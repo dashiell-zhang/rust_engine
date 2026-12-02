@@ -4,37 +4,33 @@ use md5::{Digest, Md5};
 use redis::aio::ConnectionManager;
 use std::time::Duration;
 
-/// Redis 锁续期用的 Lua 脚本
-///
-/// 先通过 GET 校验 key 的当前值与 ARGV[1] 是否一致，一致则执行 PEXPIRE 更新过期时间
-/// 使用 Lua 保证校验与续期的原子性，避免 TOCTOU 竞争
-///
-/// KEYS[1]：锁的 Redis key
-/// ARGV[1]：期望的标识值（必须与持有者写入的值一致才续期）
-/// ARGV[2]：新的过期时长（毫秒）
-/// 返回 1 表示续期成功，0 表示 key 不存在或 value 不匹配
-const RENEW_SCRIPT: &str = r#"
-    if redis.call('get', KEYS[1]) == ARGV[1] then
-        return redis.call('pexpire', KEYS[1], ARGV[2])
-    else
-        return 0
-    end
-"#;
+/// 使用 Redis 时间维护每个持有者的租约。
+const UPDATE_LEASE: &str = r#"
+local key = KEYS[1]
+local owner = ARGV[1]
+local time = redis.call('TIME')
+local now = time[1] * 1000 + math.floor(time[2] / 1000)
+local ttl = tonumber(ARGV[2])
+if ttl > 9007199254740991 - now then
+    return redis.error_reply('lease deadline exceeds exact integer range')
+end
+redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
 
-/// Redis 锁释放用的 Lua 脚本
-///
-/// 仅当 key 当前值仍等于持有者令牌时才删除，防止已过期的旧句柄误删后继持有者的锁
-const RELEASE_SCRIPT: &str = r#"
-    if redis.call('get', KEYS[1]) == ARGV[1] then
-        return redis.call('del', KEYS[1])
-    else
-        return 0
-    end
+if ARGV[3] then
+    if redis.call('ZCARD', key) >= tonumber(ARGV[3]) then return 0 end
+elseif not redis.call('ZSCORE', key, owner) then
+    return 0
+end
+
+redis.call('ZADD', key, now + ttl, owner)
+local latest = redis.call('ZREVRANGE', key, 0, 0, 'WITHSCORES')
+redis.call('PEXPIREAT', key, latest[2])
+return 1
 "#;
 
 /// 基于 Redis 的分布式锁实现
 ///
-/// 使用 `SET key value NX PX ms` 原子命令获取锁，支持跨进程与跨机器互斥
+/// 按名称共享有序集合，成员为各持有者的租约。
 /// 内部持有 `ConnectionManager`，支持自动重连，可安全地克隆并在多个任务间共享引用
 pub struct RedisLock {
     /// Redis 连接管理器
@@ -45,7 +41,7 @@ pub struct RedisLock {
 
     /// Key 前缀，用于隔离不同服务或实例的锁命名空间
     ///
-    /// 最终写入 Redis 的 key 格式为 `{prefix}{md5(key)} {slot}`
+    /// 最终写入 Redis 的 key 格式为 `{prefix}{md5(key)}`
     prefix: String,
 }
 
@@ -69,51 +65,32 @@ impl RedisLock {
         })
     }
 
-    /// 构造写入 Redis 的完整 key
-    ///
-    /// 对齐 NetEngine 的 Redis 锁 key 规则：
-    /// 先对原始 key 做 MD5，再拼接前缀和信号量槽位
-    /// 最终格式为 `{prefix}{md5(key)} {slot}`
-    fn make_key(&self, key: &str, slot: u32) -> String {
-        let key_hash = Md5::digest(key.as_bytes());
-        let key_hash = key_hash
-            .iter()
-            .map(|value| format!("{value:02X}"))
-            .collect::<String>();
-        format!("{}{} {}", self.prefix, key_hash, slot)
+    fn make_key(&self, key: &str) -> String {
+        let digest = Md5::digest(key.as_bytes());
+        let hex: String = digest.iter().map(|byte| format!("{byte:02X}")).collect();
+        format!("{}{hex}", self.prefix)
     }
 
-    /// 尝试通过 SET NX PX 原子命令占用一个 Redis 槽位
-    ///
-    /// SET key value NX PX ms：
-    /// - NX：key 不存在时才写入，保证互斥
-    /// - PX：写入时同时设置过期时间（毫秒），防止持有者崩溃后锁永久泄漏
-    ///
-    /// 返回 `true` 表示写入成功（锁已获取），`false` 表示 key 已存在
-    /// Redis 命令或网络故障会作为内部错误返回，避免伪装成锁竞争并等待到超时
-    async fn try_acquire_slot(
-        conn: &mut ConnectionManager,
-        redis_key: &str,
-        value: &str,
+    async fn try_acquire(
+        &self,
+        key: &str,
+        owner: &str,
         expiry_ms: u64,
+        limit: u32,
     ) -> Result<bool, LockError> {
-        // Redis 在 SET NX 成功时返回 "+OK"，失败时返回 nil（即 None）
-        let result: Option<String> = redis::cmd("SET")
-            .arg(redis_key)
-            .arg(value)
-            .arg("NX")
-            .arg("PX")
+        redis::Script::new(UPDATE_LEASE)
+            .key(key)
+            .arg(owner)
             .arg(expiry_ms)
-            .query_async(conn)
+            .arg(limit)
+            .invoke_async(&mut self.conn_mgr.clone())
             .await
-            .map_err(|error| LockError::InternalError(error.to_string()))?;
-
-        Ok(result.is_some())
+            .map_err(|error| LockError::InternalError(error.to_string()))
     }
 
     /// 将锁时长安全转换为 Redis 使用的正整数毫秒数
     fn expiry_millis(expiry: Duration) -> Result<u64, LockError> {
-        let millis = expiry.as_millis();
+        let millis = expiry.as_nanos().div_ceil(1_000_000);
 
         if millis == 0 || millis > i64::MAX as u128 {
             return Err(LockError::InvalidArgument {
@@ -144,8 +121,8 @@ impl RedisLock {
             // 回调立即派发释放任务，Drop 与显式 release 共享同一执行路径。
             let task = tokio::runtime::Handle::try_current().ok().map(|runtime| {
                 runtime.spawn(async move {
-                    let result: Result<i64, _> = redis::Script::new(RELEASE_SCRIPT)
-                        .key(&k).arg(v).invoke_async(&mut c).await;
+                    let result: Result<i64, _> = redis::cmd("ZREM")
+                        .arg(&k).arg(v).query_async(&mut c).await;
                     if let Err(error) = result {
                         tracing::warn!(target: "distributed_lock.redis", key = %k, %error, "释放锁失败，保留业务结果并等待租约到期");
                     }
@@ -166,8 +143,7 @@ impl RedisLock {
 impl DistributedLock for RedisLock {
     /// 阻塞式获取 Redis 锁
     ///
-    /// 以 100ms 为间隔轮询所有槽位，直到任意槽位被成功写入或超过 `expiry` 超时
-    /// 每次轮询对所有槽位各尝试一次 SET NX，获取任意一个即返回
+    /// 竞争期间按 100ms 间隔重试。
     async fn lock(
         &self,
         key: &str,
@@ -200,35 +176,32 @@ impl DistributedLock for RedisLock {
             })?;
         let lock_value = uuid::Uuid::new_v4().to_string();
 
+        let redis_key = self.make_key(key);
         loop {
-            // 每轮克隆一次连接（Arc 克隆，开销极低），保持各轮独立
-            let mut conn = self.conn_mgr.clone();
-
-            for i in 0..semaphore {
-                let redis_key = self.make_key(key, i);
-
-                if Self::try_acquire_slot(&mut conn, &redis_key, &lock_value, expiry_ms).await? {
-                    return Ok(self.build_guard(redis_key, lock_value));
-                }
+            if self
+                .try_acquire(&redis_key, &lock_value, expiry_ms, semaphore)
+                .await?
+            {
+                return Ok(self.build_guard(redis_key, lock_value));
             }
 
-            // 本轮所有槽位均被占用，检查是否已超过截止时间
-            if tokio::time::Instant::now() >= deadline {
-                return Err(LockError::Timeout {
-                    key: key.to_string(),
-                });
-            }
-
-            // 最后一轮只等待剩余时间，避免固定轮询间隔造成无谓超时漂移
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
             tokio::time::sleep(remaining.min(Duration::from_millis(100))).await;
+            if tokio::time::Instant::now() >= deadline {
+                break;
+            }
         }
+        Err(LockError::Timeout {
+            key: key.to_owned(),
+        })
     }
 
     /// 非阻塞式尝试获取 Redis 锁
     ///
-    /// 立即遍历所有槽位各尝试一次 SET NX，获取任意一个即返回 `Some`
-    /// 所有槽位均被占用时返回 `None`，不进行重试
+    /// 已达到本次申请的并发上限时返回 None。
     async fn try_lock(
         &self,
         key: &str,
@@ -253,27 +226,20 @@ impl DistributedLock for RedisLock {
             expiry
         };
         let expiry_ms = Self::expiry_millis(expiry)?;
-        let mut conn = self.conn_mgr.clone();
         let lock_value = uuid::Uuid::new_v4().to_string();
-
-        for i in 0..semaphore {
-            let redis_key = self.make_key(key, i);
-
-            if Self::try_acquire_slot(&mut conn, &redis_key, &lock_value, expiry_ms).await? {
-                return Ok(Some(self.build_guard(redis_key, lock_value)));
-            }
+        let redis_key = self.make_key(key);
+        if self
+            .try_acquire(&redis_key, &lock_value, expiry_ms, semaphore)
+            .await?
+        {
+            return Ok(Some(self.build_guard(redis_key, lock_value)));
         }
-
         Ok(None)
     }
 
     /// 续期 Redis 锁
     ///
-    /// 执行 Lua 脚本：校验 `lock_key` 对应的值与 `lock_value` 是否一致
-    /// 一致则执行 PEXPIRE 将过期时间更新为新的 `expiry`，并返回 `true`
-    /// key 不存在（已过期）或 value 不匹配时，Lua 脚本返回 0，此方法返回 `false`
-    ///
-    /// Lua 脚本保证校验与续期的原子性，无需担心 TOCTOU 竞争
+    /// 仅延长尚未过期的当前持有者租约。
     async fn renew(&self, handle: &LockGuard, expiry: Duration) -> Result<bool, LockError> {
         let expiry = if expiry.is_zero() {
             Duration::from_secs(60)
@@ -284,7 +250,7 @@ impl DistributedLock for RedisLock {
         let mut conn = self.conn_mgr.clone();
 
         // invoke_async 在 Redis 中以 EVAL 方式原子执行脚本
-        let result: i64 = redis::Script::new(RENEW_SCRIPT)
+        let result: i64 = redis::Script::new(UPDATE_LEASE)
             .key(&handle.lock_key)
             .arg(&handle.lock_value)
             .arg(expiry_ms)
@@ -293,5 +259,57 @@ impl DistributedLock for RedisLock {
             .map_err(|error| LockError::InternalError(error.to_string()))?;
 
         Ok(result == 1)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fractional_milliseconds_round_up() {
+        assert_eq!(
+            RedisLock::expiry_millis(Duration::from_nanos(1)).unwrap(),
+            1
+        );
+        assert_eq!(
+            RedisLock::expiry_millis(Duration::from_micros(1001)).unwrap(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "需要设置专用 TEST_REDIS_URL"]
+    async fn refused_lease_leaves_no_owner_and_wait_does_not_exceed_deadline() {
+        let url = std::env::var("TEST_REDIS_URL").unwrap();
+        let lock = RedisLock::new(&url, "test:lease:").await.unwrap();
+        let name = uuid::Uuid::new_v4().to_string();
+        assert!(
+            lock.try_lock(&name, Duration::from_millis(i64::MAX as u64), 1)
+                .await
+                .is_err()
+        );
+        let holder = lock
+            .try_lock(&name, Duration::from_millis(150), 1)
+            .await
+            .unwrap()
+            .unwrap();
+        // 在最后一次轮询与截止时间之间释放；逾期唤醒不得再执行获取脚本。
+        let waiting = lock.lock(&name, Duration::from_millis(80), 1);
+        tokio::pin!(waiting);
+        tokio::select! {
+            biased;
+            _ = &mut waiting => panic!("等待期间不应取得另一持有者的锁"),
+            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+        }
+        holder.release().await;
+        tokio::time::sleep(Duration::from_millis(85)).await;
+        assert!(matches!(waiting.await, Err(LockError::Timeout { .. })));
+        lock.try_lock(&name, Duration::from_secs(1), 1)
+            .await
+            .unwrap()
+            .unwrap()
+            .release()
+            .await;
     }
 }

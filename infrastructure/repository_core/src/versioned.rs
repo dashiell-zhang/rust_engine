@@ -23,6 +23,35 @@ macro_rules! impl_versioned_entity {
     };
 }
 
+/// PostgreSQL 以十进制无符号整数输出系统列 xmin。
+pub fn row_version_number(xmin: &str) -> u32 {
+    xmin.parse().expect("PostgreSQL xmin must be a u32")
+}
+
+/// 比较表单读取时的版本，包括没有修改字段的提交。
+pub fn ensure_row_version(
+    xmin: &str,
+    expected: Option<u32>,
+) -> Result<(), common::app_error::AppError> {
+    if Some(row_version_number(xmin)) == expected {
+        Ok(())
+    } else {
+        Err(common::app_error::AppError::bad_request(
+            "数据已发生变化，请刷新后重试",
+        ))
+    }
+}
+
+/// 将更新时的版本冲突映射为与表单预检相同的公共错误。
+pub fn write_error(error: DbErr) -> common::app_error::AppError {
+    match error {
+        DbErr::RecordNotUpdated => {
+            common::app_error::AppError::bad_request("数据已发生变化，请刷新后重试")
+        }
+        other => common::app_error::AppError::internal(other.to_string()),
+    }
+}
+
 /// PostgreSQL 自动提供 xmin，建表时不得把它当作用户列创建。
 /// 保留 SeaORM 生成的其他列、主键、外键和注释，在语句树上处理，不改写 SQL 文本。
 pub fn create_table_from_entity<E: EntityTrait>(

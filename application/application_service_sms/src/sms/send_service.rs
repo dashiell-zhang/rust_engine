@@ -19,7 +19,7 @@ impl<'a> SendSmsService<'a> {
 
 #[async_trait]
 impl application_interface::services::sms::SmsService for SendSmsService<'_> {
-    /// 源应用服务返回 Task，等待提供商完成但不使用其 bool 结果。
+    /// 将提供商的受理结果传回任务执行器。
     async fn send_sms(&self, message: SendSmsDto) -> Result<(), AppError> {
         self.context
             .sms_sender
@@ -29,7 +29,6 @@ impl application_interface::services::sms::SmsService for SendSmsService<'_> {
                 template_code: message.template_code,
                 template_params: message.template_params,
             })
-            .await?;
-        Ok(())
+            .await
     }
 }

@@ -1,0 +1,14 @@
+[
+  {
+    "kind": "Sql",
+    "value": "UPDATE \"EventBusMessage\" SET \"Payload\" = 'null' WHERE \"Payload\" IS NULL"
+  },
+  {
+    "kind": "Sql",
+    "value": "ALTER TABLE \"EventBusMessage\" ALTER COLUMN \"Payload\" SET NOT NULL"
+  },
+  {
+    "kind": "Sql",
+    "value": "COMMENT ON COLUMN \"EventBusMessage\".\"Payload\" IS E'使用统一约定序列化的事件参数'"
+  }
+]

@@ -94,7 +94,7 @@ struct MessageRow {
     position: i64,
     event_id: Uuid,
     event_name: String,
-    payload: String,
+    payload: Option<String>,
     create_time: Option<DateTime<Utc>>,
     time_infinity: i32,
 }

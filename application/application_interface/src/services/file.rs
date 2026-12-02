@@ -22,12 +22,12 @@ pub trait FileService: Send + Sync {
         is_get_url: bool,
     ) -> Result<Vec<FileInfoDto>, AppError>;
     async fn get_file_relative_path(&self, file_id: i64) -> Result<String, AppError>;
-    async fn bind_files(
+    async fn sync_cover_files(
         &self,
         business: &str,
-        sign: &str,
         upload_key: i64,
         business_id: i64,
+        removed_cover_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError>;
     async fn sync_content_files(

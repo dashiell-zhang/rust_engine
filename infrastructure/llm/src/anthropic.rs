@@ -107,7 +107,7 @@ impl LlmClient for AnthropicMessagesClient {
             let mut lines = crate::streaming::lines(response);
             let mut message_id: Option<String> = None;
             let mut model = request.model.clone();
-            let mut input_tokens: Option<i32> = None;
+            let mut input_usage = AnthropicUsageDto::default();
 
             while let Some(line) = lines.next().await {
                 let line = line?;
@@ -126,7 +126,7 @@ impl LlmClient for AnthropicMessagesClient {
                         if let Some(message) = wire.message {
                             message_id = message.id;
                             model = message.model.unwrap_or_else(|| model.clone());
-                            input_tokens = message.usage.and_then(|usage| usage.input_tokens);
+                            input_usage = message.usage.unwrap_or_default();
                         }
                     }
                     "content_block_delta" => {
@@ -151,7 +151,12 @@ impl LlmClient for AnthropicMessagesClient {
                         }
                     }
                     "message_delta" => {
-                        let output_tokens = wire.usage.and_then(|usage| usage.output_tokens);
+                        let usage = wire.usage.unwrap_or_default();
+                        input_usage.input_tokens = usage.input_tokens.or(input_usage.input_tokens);
+                        input_usage.cache_read_input_tokens = usage.cache_read_input_tokens.or(input_usage.cache_read_input_tokens);
+                        input_usage.cache_creation_input_tokens = usage.cache_creation_input_tokens.or(input_usage.cache_creation_input_tokens);
+                        let input_tokens = input_usage.total_input();
+                        let output_tokens = usage.output_tokens;
                         let finish_reason = wire.delta.and_then(|delta| delta.stop_reason);
                         let usage = if input_tokens.is_none() && output_tokens.is_none() {
                             None
@@ -189,6 +194,7 @@ impl LlmClient for AnthropicMessagesClient {
                     _ => {}
                 }
             }
+            Err(LlmError::StreamParse("Anthropic stream ended before message_stop.".into()))?;
         })
     }
 }
@@ -264,9 +270,9 @@ fn map_response(
     fallback_model: &str,
 ) -> Result<ChatResponse, LlmError> {
     let usage = dto.usage.map(|usage| Usage {
-        prompt_tokens: usage.input_tokens,
+        prompt_tokens: usage.total_input(),
         completion_tokens: usage.output_tokens,
-        total_tokens: add_tokens(usage.input_tokens, usage.output_tokens),
+        total_tokens: add_tokens(usage.total_input(), usage.output_tokens),
     });
 
     Ok(ChatResponse {
@@ -345,12 +351,29 @@ struct AnthropicDeltaDto {
 }
 
 /// Anthropic 用量统计
-#[derive(ProtocolModel)]
+#[derive(ProtocolModel, Default)]
 struct AnthropicUsageDto {
+    #[serde(rename = "cache_read_input_tokens")]
+    cache_read_input_tokens: Option<i32>,
+    #[serde(rename = "cache_creation_input_tokens")]
+    cache_creation_input_tokens: Option<i32>,
     #[serde(rename = "input_tokens")]
     input_tokens: Option<i32>,
     #[serde(rename = "output_tokens")]
     output_tokens: Option<i32>,
+}
+
+impl AnthropicUsageDto {
+    fn total_input(&self) -> Option<i32> {
+        [
+            self.input_tokens,
+            self.cache_read_input_tokens,
+            self.cache_creation_input_tokens,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(i32::wrapping_add)
+    }
 }
 
 /// Anthropic 错误详情

@@ -185,24 +185,6 @@ impl TaskServiceHostBuilder {
         let build_event_transport = self.build_event_transport.ok_or("宿主未注册事件后端")?;
         let transport = build_event_transport(&self.settings, &identifier_generator)?;
         let event_publisher = event_bus::EventPublisher::new(transport.clone());
-        let startup_stopping = event_bus::CancellationToken::new();
-        let prepare = event_bus::PreparedEventBus::prepare(
-            transport,
-            self.settings.event_bus.clone(),
-            &startup_stopping,
-        );
-        tokio::pin!(prepare);
-        let event_bus = tokio::select! {
-            result = &mut prepare => result?,
-            signal = common::system_helper::wait_for_shutdown() => {
-                startup_stopping.cancel();
-                // 让适配器完成服务器端取消，仍遵守宿主三十秒停机上限。
-                let deadline = cleanup.begin_shutdown();
-                let _ = tokio::time::timeout_at(deadline, &mut prepare).await;
-                signal?;
-                return Err("事件总线启动已取消".to_string());
-            },
-        };
         let mut event_listeners = event_bus::EventListenerRegistry::default();
 
         let resources = match self.build_resources {
@@ -221,6 +203,26 @@ impl TaskServiceHostBuilder {
             feature.register_background_services(&mut background_services, &feature_context)?;
             feature.register_event_listeners(&mut event_listeners, &feature_context)?;
         }
+        let startup_stopping = event_bus::CancellationToken::new();
+        let prepare = event_bus::PreparedEventBus::prepare_for_listeners(
+            transport,
+            self.settings.event_bus.clone(),
+            &startup_stopping,
+            !event_listeners.is_empty() || !cfg!(debug_assertions),
+        );
+        tokio::pin!(prepare);
+        let event_bus = tokio::select! {
+            result = &mut prepare => result?,
+            signal = common::system_helper::wait_for_shutdown() => {
+                startup_stopping.cancel();
+                // 让适配器完成服务器端取消，仍遵守宿主三十秒停机上限。
+                let deadline = cleanup.begin_shutdown();
+                let _ = tokio::time::timeout_at(deadline, &mut prepare).await;
+                signal?;
+                return Err("事件总线启动已取消".to_string());
+            },
+        };
+
         let registry = build_task_registry(self.features, &feature_context)?;
 
         let store: Arc<dyn QueueTaskStore> = Arc::new(DatabaseQueueTaskStore::new(

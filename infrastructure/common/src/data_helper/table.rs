@@ -114,6 +114,7 @@ pub struct DataTable {
     name: String,
     columns: Vec<DataColumn>,
     rows: Vec<DataTableRow>,
+    pub(super) excel_row_numbers: Vec<u32>,
 }
 
 impl DataTable {
@@ -131,6 +132,7 @@ impl DataTable {
             name: name.into(),
             columns,
             rows: Vec::new(),
+            excel_row_numbers: Vec::new(),
         })
     }
 
@@ -140,6 +142,25 @@ impl DataTable {
     pub fn columns(&self) -> &[DataColumn] {
         &self.columns
     }
+    pub(super) fn map_rows<T>(
+        &self,
+        mut convert: impl FnMut(&DataTableRow) -> PropertyResult<T>,
+    ) -> PropertyResult<Vec<T>> {
+        self.rows
+            .iter()
+            .enumerate()
+            .map(|(index, row)| {
+                convert(row).map_err(|error| {
+                    let number = self
+                        .excel_row_numbers
+                        .get(index)
+                        .map_or(index + 1, |&row| row as usize);
+                    serde_json::Error::custom(format!("第 {number} 行，{error}"))
+                })
+            })
+            .collect()
+    }
+
     pub fn rows(&self) -> &[DataTableRow] {
         &self.rows
     }

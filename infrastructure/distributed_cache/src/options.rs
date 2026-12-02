@@ -36,22 +36,26 @@ impl CacheEntryOptions {
         }
     }
 
-    /// 生成内部元数据
+    /// 生成内部元数据。无法表示的期限会返回参数错误。
+    ///
+    /// ```
+    /// use distributed_cache::CacheEntryOptions;
+    /// use std::time::{Duration, SystemTime};
+    ///
+    /// assert!(CacheEntryOptions::relative(Duration::MAX).to_metadata(SystemTime::now()).is_err());
+    /// ```
     pub fn to_metadata(&self, now: SystemTime) -> Result<CacheMetadata, CacheError> {
         match &self.expiry {
             None => Ok(CacheMetadata::default()),
             Some(CacheExpiry::Relative(expiry)) => {
                 ensure_duration_positive(*expiry, "relative expiration 必须大于 0")?;
-                Ok(CacheMetadata::new(
-                    Some(system_time_to_unix_ms(now + *expiry)?),
-                    None,
-                ))
+                Ok(CacheMetadata::new(Some(expiry_millis(now, *expiry)?), None))
             }
             Some(CacheExpiry::Sliding(expiry)) => {
                 ensure_duration_positive(*expiry, "sliding expiration 必须大于 0")?;
                 let expiry_ms = duration_to_u64_ms(*expiry, "sliding expiration 超出支持范围")?;
                 Ok(CacheMetadata::new(
-                    Some(system_time_to_unix_ms(now + *expiry)?),
+                    Some(expiry_millis(now, *expiry)?),
                     Some(expiry_ms),
                 ))
             }
@@ -122,10 +126,18 @@ impl CacheMetadata {
             return Ok(None);
         };
 
-        let new_expiry = now + Duration::from_millis(expiry_ms);
-        self.expires_at_unix_ms = Some(system_time_to_unix_ms(new_expiry)?);
+        self.expires_at_unix_ms = Some(expiry_millis(now, Duration::from_millis(expiry_ms))?);
         Ok(Some(Duration::from_millis(expiry_ms)))
     }
+}
+
+fn expiry_millis(now: SystemTime, duration: Duration) -> Result<u64, CacheError> {
+    let end = now
+        .checked_add(duration)
+        .ok_or_else(|| CacheError::InvalidArgument {
+            message: "缓存过期时间超出支持范围".into(),
+        })?;
+    system_time_to_unix_ms(end)
 }
 
 /// 校验 key

@@ -241,6 +241,7 @@ impl Worker {
         let interval = Duration::from_millis(self.settings.flush_interval_milliseconds);
         let mut due = Instant::now() + interval;
         let mut retry_seconds = 1;
+        let mut observed_shutdown = false;
         loop {
             if self.abort.is_cancelled() {
                 break;
@@ -290,6 +291,7 @@ impl Worker {
                     Err(error) => {
                         self.state.diagnostics.failure(Operation::Write, error);
                         tokio::select! { _ = self.abort.cancelled() => break,
+                        _ = self.closing.cancelled(), if !observed_shutdown => { observed_shutdown = true; }
                         _ = tokio::time::sleep(Duration::from_secs(retry_seconds)) => {} }
                         retry_seconds = (retry_seconds * 2).min(30);
                     }

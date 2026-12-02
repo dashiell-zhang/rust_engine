@@ -62,6 +62,9 @@ pub struct LlmModelIdQuery {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmModelDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// ID
     pub id: String,
 
@@ -98,6 +101,13 @@ pub struct LlmModelDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.LLM.LlmModel.EditLlmModelDto")]
 pub struct EditLlmModelDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 模型显示名称
     #[json(required = "名称不可以空")]
     pub name: String,
@@ -211,6 +221,9 @@ pub struct LlmAppIdQuery {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmAppDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// ID
     pub id: String,
 
@@ -258,6 +271,13 @@ pub struct LlmAppDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.LLM.LlmApp.EditLlmAppDto")]
 pub struct EditLlmAppDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 应用标记
     #[json(required = "Code 不可以空")]
     pub code: String,
@@ -325,10 +345,10 @@ pub struct TestLlmAppRequest {
     pub prompt_template: String,
 
     /// 额外请求参数
-    #[json(dictionary_value_name = "System.Text.Json.Nodes.JsonNode")]
-    #[serde(default, deserialize_with = "deserialize_llm_extra_body")]
-    #[schema(value_type = Option<std::collections::HashMap<String, serde_json::Value>>)]
-    pub extra_body: Option<indexmap::IndexMap<String, Box<serde_json::value::RawValue>>>,
+    #[serde(default)]
+    #[json(value)]
+    #[schema(value_type = Option<serde_json::Value>)]
+    pub extra_body: Option<Box<serde_json::value::RawValue>>,
 
     /// 模板参数
     #[serde(default, deserialize_with = "deserialize_llm_parameters")]
@@ -471,9 +491,28 @@ fn deserialize_llm_parameters<'de, D: serde::Deserializer<'de>>(
     serde_json::from_value(value).map_err(serde::de::Error::custom)
 }
 
-/// 扩展请求体必须为对象；对象的动态键和值直接保留给协议层。
-fn deserialize_llm_extra_body<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<super::invocation::LlmExtraBody>, D::Error> {
-    Option::<super::invocation::LlmExtraBody>::deserialize(deserializer)
+#[cfg(test)]
+mod tests {
+    use super::TestLlmAppRequest;
+    use common::json_helper::input::{JsonReadError, read_json_model};
+
+    #[test]
+    fn retained_and_ignored_json_fields_use_their_respective_depth_limits() {
+        fn request(
+            field: &str,
+            containers: usize,
+        ) -> Result<Option<TestLlmAppRequest>, JsonReadError> {
+            let nested = format!("{}0{}", "[".repeat(containers), "]".repeat(containers));
+            let body = format!(r#"{{"promptTemplate":"hello","{field}":{nested}}}"#);
+            read_json_model(body.as_bytes())
+        }
+
+        assert!(matches!(request("extraBody", 63), Ok(Some(_))));
+        assert!(matches!(
+            request("extraBody", 64),
+            Err(JsonReadError::Depth { maximum: 64, .. })
+        ));
+        assert!(matches!(request("ignored", 95), Ok(Some(_))));
+        assert!(request("ignored", 160).is_err());
+    }
 }

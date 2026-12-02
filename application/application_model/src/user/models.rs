@@ -43,6 +43,9 @@ impl crate::shared::models::PageRequest for UserPageRequest {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct UserDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// 用户 ID
     pub id: String,
 
@@ -75,6 +78,13 @@ pub struct UserDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.User.User.EditUserDto")]
 pub struct EditUserDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 姓名
     #[json(required = "名称不可以空")]
     pub name: String,
@@ -95,8 +105,8 @@ pub struct EditUserDto {
     pub email: Option<String>,
 
     /// 密码
-    #[json(required = "密码不可以为空")]
-    pub password: String,
+    #[serde(default)]
+    pub password: Option<String>,
 
     /// 角色 ID 列表
     #[serde(default, deserialize_with = "deserialize_role_ids")]

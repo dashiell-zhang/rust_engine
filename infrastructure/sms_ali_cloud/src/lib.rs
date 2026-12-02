@@ -154,38 +154,39 @@ impl AliyunSmsSender {
         }
         Ok(builder)
     }
+}
 
-    /// 请求结束即完成源组件调用，不检查业务 Code。
-    async fn send_request(&self, request: SendSmsRequest) -> Result<(), AppError> {
+#[async_trait]
+impl AppSmsSender for AliyunSmsSender {
+    /// 提供商确认受理后返回，由队列管理失败重试。
+    async fn send_sms(&self, request: SendSmsRequest) -> Result<(), AppError> {
         self.validate_settings()?;
         let response = self
             .build_request(&request)?
             .send()
             .await
-            .map_err(|_| AppError::internal("阿里云短信请求失败"))?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    AppError::internal("阿里云短信请求超时")
+                } else {
+                    AppError::internal("阿里云短信请求失败")
+                }
+            })?;
         let status = response.status();
         if !status.is_success() {
             return Err(AppError::internal(format!(
                 "阿里云短信 HTTP 请求失败: {status}"
             )));
         }
-        let _: AliyunSmsResponse = response
+        let submission: AliyunSmsResponse = response
             .json()
             .await
             .map_err(|_| AppError::internal("阿里云短信响应格式无效"))?;
-        Ok(())
+        submission.ensure_accepted()
     }
 }
 
-#[async_trait]
-impl AppSmsSender for AliyunSmsSender {
-    /// 与源组件 catch 一致，发送异常返回 false。
-    async fn send_sms(&self, request: SendSmsRequest) -> Result<bool, AppError> {
-        Ok(self.send_request(request).await.is_ok())
-    }
-}
-
-/// SDK 响应字段允许缺失；业务 Code 不决定此组件的返回值。
+/// 阿里云短信受理状态。
 #[derive(Deserialize)]
 struct AliyunSmsResponse {
     #[serde(rename = "RequestId")]
@@ -193,9 +194,18 @@ struct AliyunSmsResponse {
     #[serde(rename = "BizId")]
     _biz_id: Option<String>,
     #[serde(rename = "Code")]
-    _code: Option<String>,
+    code: Option<String>,
     #[serde(rename = "Message")]
     _message: Option<String>,
+}
+
+impl AliyunSmsResponse {
+    fn ensure_accepted(&self) -> Result<(), AppError> {
+        if self.code.as_deref() != Some("OK") {
+            return Err(AppError::internal("阿里云短信未获受理"));
+        }
+        Ok(())
+    }
 }
 
 /// 阿里云短信端点。
@@ -221,4 +231,19 @@ fn sha256_hex(value: &[u8]) -> String {
 /// 十六进制小写编码。
 fn hex_lower(value: &[u8]) -> String {
     value.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_acceptance_succeeds() {
+        let accepted: AliyunSmsResponse = serde_json::from_str(r#"{"Code":"OK"}"#).unwrap();
+        assert!(accepted.ensure_accepted().is_ok());
+        for rejected in [r#"{"Code":"Ok"}"#, r#"{}"#, r#"{"Code":"Rejected"}"#] {
+            let submission: AliyunSmsResponse = serde_json::from_str(rejected).unwrap();
+            assert!(submission.ensure_accepted().is_err());
+        }
+    }
 }

@@ -114,14 +114,12 @@ impl<'a> LlmInvokeService<'a> {
             while let Some(chunk) = stream.next().await {
                 let chunk = chunk?;
 
-                if let Some(content) = chunk.choices.first().and_then(|choice| choice.delta.content.as_ref()) {
-                    assistant_content.push_str(content);
+                for choice in chunk.choices.iter().filter(|choice| choice.index == 0) {
+                    if let Some(content) = &choice.delta.content {
+                        assistant_content.push_str(content);
+                    }
+                    is_completed |= choice.finish_reason.as_ref().is_some_and(|reason| !reason.trim().is_empty());
                 }
-
-                if chunk.choices.iter().any(|choice| choice.finish_reason.as_ref().is_some_and(|reason| !reason.trim().is_empty())) {
-                    is_completed = true;
-                }
-
                 yield chunk;
             }
 
@@ -311,7 +309,7 @@ impl<'a> LlmInvokeService<'a> {
             content: user_prompt.clone(),
         });
 
-        let extra_body = parse_runtime_extra_body(app.extra_body_json.as_deref(), code)?;
+        let extra_body = super::app_service::read_extra_body(app.extra_body_json.as_deref())?;
         let request = AppLlmChatRequest {
             model: model_config.model_id.clone(),
             messages,
@@ -346,34 +344,4 @@ struct PreparedChat {
 
     /// User 提示词
     user_prompt: String,
-}
-
-/// 运行时配置损坏属于内部错误；空键和 null 值不进入协议请求。
-fn parse_runtime_extra_body(
-    value: Option<&str>,
-    code: &str,
-) -> Result<Option<application_model::llm::invocation::LlmExtraBody>, AppError> {
-    let Some(value) = value.filter(|value| !value.trim().is_empty()) else {
-        return Ok(None);
-    };
-    let entries = common::json_helper::input::parse_json_object_entries(value).map_err(|_| {
-        AppError::internal(format!("LLM app ExtraBodyJson is invalid JSON: {code}"))
-    })?;
-    let Some(entries) = entries else {
-        return Err(AppError::internal(format!(
-            "LLM app ExtraBodyJson must be a JSON object: {code}"
-        )));
-    };
-    let mut object = application_model::llm::invocation::LlmExtraBody::new();
-    for (key, value) in entries {
-        // JsonObject 首次枚举会先建立完整字典，空键/null 的过滤不能绕过重复键错误。
-        if object.contains_key(&key) {
-            return Err(AppError::internal(format!(
-                "ExtraBodyJson 包含重复属性: {key}"
-            )));
-        }
-        object.insert(key, value);
-    }
-    object.retain(|key, value| !key.trim().is_empty() && value.get() != "null");
-    Ok((!object.is_empty()).then_some(object))
 }

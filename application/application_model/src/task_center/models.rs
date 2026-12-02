@@ -198,6 +198,9 @@ pub struct QueueTaskIdQuery {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct TaskSettingDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// 任务配置 ID
     pub id: String,
 
@@ -237,6 +240,13 @@ pub struct TaskSettingDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.TaskCenter.EditTaskSettingDto")]
 pub struct EditTaskSettingDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 并发信号量
     #[serde(
         default,

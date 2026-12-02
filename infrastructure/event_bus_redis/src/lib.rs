@@ -49,15 +49,18 @@ impl EventTransport for RedisEventTransport {
     }
     async fn append(&self, message: EventEnvelope) -> EventResult<()> {
         let mut connection = self.connection().await?;
-        redis::cmd("XADD")
+        let mut command = redis::cmd("XADD");
+        command
             .arg(&self.key)
             .arg("*")
             .arg("event-id")
             .arg(message.event_id.simple().to_string())
             .arg("event-name")
-            .arg(message.event_name)
-            .arg("payload")
-            .arg(message.payload)
+            .arg(message.event_name);
+        if let Some(payload) = message.payload {
+            command.arg("payload").arg(payload);
+        }
+        command
             .query_async::<String>(&mut connection)
             .await
             .map(|_| ())
@@ -146,7 +149,7 @@ fn parse(id: &str, fields: &[redis::Value]) -> EventResult<(DateTime<Utc>, Event
             event_id: common::data_helper::parse_guid(&field("event-id")?)
                 .ok_or("事件标识格式无效")?,
             event_name,
-            payload: field("payload")?,
+            payload: values.get("payload").cloned(),
         },
     ))
 }

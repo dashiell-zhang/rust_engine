@@ -207,7 +207,8 @@ impl QueueTaskHandler for SendSmsQueueTask {
     /// 执行短信发送队列任务
     async fn execute(&self, context: QueueTaskContext) -> Result<(), String> {
         let message = context
-            .deserialize_parameter::<Option<_>>()?
+            .deserialize_parameter::<Option<_>>()
+            .map_err(|_| "短信发送任务参数格式无效".to_string())?
             .ok_or_else(|| "短信发送任务参数为空".to_string())?;
         let service = self.services.sms();
         service
@@ -434,4 +435,34 @@ async fn enqueue_queue_task_record(
         .map_err(|error| format!("写入示例队列任务失败: {error}"))?;
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use application_interface::services::{message::MessageService, sms::SmsService};
+
+    struct UnusedServices;
+    impl TaskServiceFactory for UnusedServices {
+        fn message(&self) -> Box<dyn MessageService + '_> {
+            unreachable!()
+        }
+        fn sms(&self) -> Box<dyn SmsService + '_> {
+            panic!("无效参数不应到达短信提供商")
+        }
+    }
+
+    #[tokio::test]
+    async fn malformed_sms_fails_without_returning_parameter_values() {
+        let task = SendSmsQueueTask::new(Arc::new(UnusedServices));
+        let context = QueueTaskContext {
+            id: 1,
+            name: SYSTEM_QUEUE_SEND_SMS.to_string(),
+            parameter: Some(r#"{"TemplateParams":"private-test-value"}"#.into()),
+        };
+        assert_eq!(
+            task.execute(context).await.unwrap_err(),
+            "短信发送任务参数格式无效"
+        );
+    }
 }

@@ -114,6 +114,7 @@ impl QueueLimitState {
 }
 
 /// 为单个路由挂载队列限制中间件
+/// 混合部署时，action 使用双方约定的处理器名称，以便竞争同一把 Redis 锁。
 pub fn queue_limit_method_router<TState>(
     route: MethodRouter<TState>,
     distributed_lock: Arc<dyn DistributedLock>,

@@ -29,6 +29,7 @@ impl Serialize for Parameters {
 pub(crate) async fn read(
     request: Request,
 ) -> Result<(Request, Result<Parameters, String>), Box<Response>> {
+    let has_body = crate::json_body::BodyPresence::from_request(&request).0;
     let (parts, body) = request.into_parts();
     let mut parameters = Parameters(collect_joined_pairs(form_urlencoded::parse(
         parts.uri.query().unwrap_or_default().as_bytes(),
@@ -38,7 +39,7 @@ pub(crate) async fn read(
         .get(CONTENT_LENGTH)
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.parse::<u64>().ok());
-    if !length.is_some_and(|length| length > 0) {
+    if !has_body {
         return Ok((Request::from_parts(parts, body), Ok(parameters)));
     }
     if length.is_some_and(|length| length > DEFAULT_BUFFERED_BODY_LIMIT_BYTES as u64) {

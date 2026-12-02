@@ -96,7 +96,13 @@ docker compose exec -T dev cargo build --workspace --locked
 
 也可使用 [VS Code 任务](.vscode/tasks.json)中以 `container` 开头的任务。
 
+## 接入 NetEngine AdminApp
+
+先完成业务库迁移，按[管理员初始化](docs/authorization-initialization.md)调用 `POST /Authorize/InitData`，再打开 AdminApp 并用初始化文件中的账户登录。AdminApp 的 `Presentation/Admin.App/Program.cs` 指定了管理 API 地址 `https://localhost:9833/`。开发时让 Rust 管理宿主在该端口[监听 HTTPS](docs/webapi-network.md)，或通过本地反向代理转发；证书须受浏览器信任，管理端 CORS 配置须允许前端来源。在容器部署中，将相应端口映射到浏览器所在电脑的回环地址。
+
 ## 目录与扩展入口
+
+[按场景查找全部 crate](docs/components.md)，其中包含角色编辑、客户端请求和后台消息的阅读顺序。
 
 | 目录 | 放什么 |
 | --- | --- |
@@ -125,4 +131,4 @@ docker compose exec -T dev cargo build --workspace --locked
 | 数据库 | [模块装配](docs/database-modules.md)、[迁移工具](docs/repository-tool.md)、[软删除](docs/soft-delete.md)、[并发保存](docs/optimistic-concurrency.md)、[时间分区](docs/postgresql-partitions.md) |
 | 后台与集成 | [任务服务](docs/task-service.md)、[事件广播](docs/event-bus.md)、[HTTP 客户端](docs/http-client.md)、[LLM 调用](docs/llm.md)、[支付接口](docs/payments.md) |
 | 日志与协调 | [数据库日志](docs/database-logger.md)、[文件日志](docs/local-file-logger.md)、[ID 生成器](docs/identifier-generator.md)、[分布式锁](infrastructure/distributed_lock/README.md) |
-| 公共工具 | [数据与 Excel](docs/common-data.md)、[字符串工具](docs/common-string.md) |
+| 公共工具 | [数据与 Excel](docs/common-data.md)、[字符串工具](docs/common-string.md)、[缓存读写](docs/cache.md) |

@@ -1,4 +1,4 @@
-use std::collections::{HashMap, hash_map::Entry};
+use std::collections::HashMap;
 
 use common::{app_error::AppError, string_helper::ordinal_ignore_case_key};
 
@@ -31,18 +31,9 @@ impl LlmParameters {
         comparison: LlmParameterComparison,
     ) -> Result<Self, AppError> {
         let mut parameters = Self::new(comparison);
+        validate_names(values.keys().map(String::as_str))?;
         for (key, value) in values {
-            let key = parameters.key(&key);
-            match parameters.values.entry(key) {
-                Entry::Vacant(entry) => {
-                    entry.insert(value);
-                }
-                Entry::Occupied(_) => {
-                    return Err(AppError::internal(
-                        "LLM parameter names collide under the selected comparison",
-                    ));
-                }
-            }
+            parameters.values.insert(parameters.key(&key), value);
         }
         Ok(parameters)
     }
@@ -87,4 +78,18 @@ impl From<HashMap<String, Option<String>>> for LlmParameters {
             comparison: LlmParameterComparison::Ordinal,
         }
     }
+}
+
+/// 保留参数拼写并报告仅大小写不同的第一对名称。
+pub fn validate_names<'a>(names: impl IntoIterator<Item = &'a str>) -> Result<(), AppError> {
+    let mut seen = HashMap::new();
+    for name in names {
+        let previous = seen.entry(ordinal_ignore_case_key(name)).or_insert(name);
+        if *previous != name {
+            return Err(AppError::bad_request(format!(
+                "参数名“{previous}”和“{name}”仅大小写不同，请统一拼写"
+            )));
+        }
+    }
+    Ok(())
 }

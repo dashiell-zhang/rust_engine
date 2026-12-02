@@ -87,7 +87,7 @@ pub is_enable: Option<bool>,
 
 JSON 接受 `application/json`、`text/json` 和 `application/*+json`，默认 UTF-8，也支持已声明的 UTF-16 小端字符集。不支持的媒体类型或编码返回 415 ProblemDetails。
 
-空正文和根 null 不会变成默认业务对象；空对象 `{}` 仍执行字段验证。对象和数组最多嵌套 64 层，类型、范围或格式错误返回 400。错误文本用于诊断，调用方应先依据状态码判断失败。
+空正文和根 null 不会变成默认业务对象；空对象 `{}` 仍执行字段验证。绑定到模型的对象和数组最多嵌套 64 层，以便事件、缓存和管理端都能读取。未声明的属性只做 JSON 语法检查，沿用 serde_json 的原生递归限制，类型、范围或格式错误返回 400。错误文本用于诊断，调用方应先依据状态码判断失败。
 
 需要保留原文验签时使用 `JsonWithBody`，不应重新序列化模型代替原始正文。普通文件上传使用 `uploaded_file::FormFile`，详见[文件接口](webapi-files.md)。
 

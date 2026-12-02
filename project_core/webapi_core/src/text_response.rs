@@ -36,10 +36,7 @@ pub async fn from_response(response: Response) -> Response {
 fn snapshot(text: &str) -> Option<crate::object_response::ObjectResponse> {
     let mut json = Vec::new();
     common::json_helper::write_controller_json(&mut json, text).ok()?;
-    Some(crate::object_response::ObjectResponse {
-        json: json.into(),
-        internal_json: crate::object_response::ObjectResponse::internal_json(text),
-    })
+    Some(crate::object_response::ObjectResponse { json: json.into() })
 }
 
 fn with_snapshot(

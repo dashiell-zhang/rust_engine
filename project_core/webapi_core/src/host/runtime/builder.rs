@@ -244,24 +244,6 @@ impl WebApiHostBuilder {
         let build_event_transport = self.build_event_transport.ok_or("宿主未注册事件后端")?;
         let transport = build_event_transport(&self.settings, &identifier_generator)?;
         let event_publisher = event_bus::EventPublisher::new(transport.clone());
-        let startup_stopping = event_bus::CancellationToken::new();
-        let prepare = event_bus::PreparedEventBus::prepare(
-            transport,
-            self.settings.event_bus.clone(),
-            &startup_stopping,
-        );
-        tokio::pin!(prepare);
-        let event_bus = tokio::select! {
-            result = &mut prepare => result?,
-            signal = common::system_helper::wait_for_shutdown() => {
-                startup_stopping.cancel();
-                // 让适配器完成服务器端取消，仍遵守宿主三十秒停机上限。
-                let deadline = cleanup.begin_shutdown();
-                let _ = tokio::time::timeout_at(deadline, &mut prepare).await;
-                signal?;
-                return Err("事件总线启动已取消".to_string());
-            },
-        };
         let mut event_listeners = event_bus::EventListenerRegistry::default();
 
         // 输出关键宿主配置 便于排查启动期依赖装配问题
@@ -370,6 +352,26 @@ impl WebApiHostBuilder {
                 "Feature 路由注册完成"
             );
         }
+
+        let startup_stopping = event_bus::CancellationToken::new();
+        let prepare = event_bus::PreparedEventBus::prepare_for_listeners(
+            transport,
+            app_state.settings.event_bus.clone(),
+            &startup_stopping,
+            !event_listeners.is_empty(),
+        );
+        tokio::pin!(prepare);
+        let event_bus = tokio::select! {
+            result = &mut prepare => result?,
+            signal = common::system_helper::wait_for_shutdown() => {
+                startup_stopping.cancel();
+                // 让适配器完成服务器端取消，仍遵守宿主三十秒停机上限。
+                let deadline = cleanup.begin_shutdown();
+                let _ = tokio::time::timeout_at(deadline, &mut prepare).await;
+                signal?;
+                return Err("事件总线启动已取消".to_string());
+            },
+        };
 
         tracing::info!(target: "app.startup", "业务路由注册完成，开始增强 OpenAPI");
 
@@ -552,5 +554,6 @@ fn cache_component_name(settings: &Settings) -> &'static str {
     match settings.cache.component {
         CacheComponent::InMemory => "in_memory",
         CacheComponent::Redis => "redis",
+        CacheComponent::RedisHash => "redis_hash",
     }
 }

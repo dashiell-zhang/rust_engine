@@ -28,39 +28,52 @@ pub async fn etag_middleware(request: Request, next: Next) -> Response {
         .iter()
         .cloned()
         .collect();
-    let mut response = crate::object_response::ETAG_SERIALIZATION
-        .scope(true, next.run(request))
-        .await;
-    if response.status() != StatusCode::OK {
-        return response;
+    let mut response = next.run(request).await;
+    if response.status() == StatusCode::OK
+        && response
+            .extensions()
+            .get::<crate::object_response::ObjectResponse>()
+            .is_some_and(|obj| !obj.is_null())
+    {
+        response.extensions_mut().insert(ConditionalGet(incoming));
     }
-    let Some(object) = response
-        .extensions()
-        .get::<crate::object_response::ObjectResponse>()
+    response
+}
+
+/// 媒体类型和字符集协商完成后，按实际返回字节计算弱验证标记。
+#[derive(Clone)]
+struct ConditionalGet(Vec<HeaderValue>);
+
+pub(crate) async fn apply(mut response: Response) -> Response {
+    let Some(ConditionalGet(incoming)) = response.extensions_mut().remove::<ConditionalGet>()
     else {
         return response;
     };
-    if object.is_null() {
-        return response;
-    }
-    let Some(json) = &object.internal_json else {
-        return crate::error::internal_error_response("ETag 对象序列化失败");
+    let (parts, body) = response.into_parts();
+    let Ok(bytes) = axum::body::to_bytes(body, usize::MAX).await else {
+        return crate::error::internal_error_response("ETag 正文读取失败");
     };
-    let digest = Sha256::digest(json);
-    let value = format!("\"{}\"", general_purpose::STANDARD.encode(digest));
-    let Ok(etag) = HeaderValue::from_str(&value) else {
-        return response;
-    };
-    if incoming.len() == 1 && incoming[0] == etag {
+    let tag = format!(
+        "\"{}\"",
+        general_purpose::STANDARD.encode(Sha256::digest(&bytes))
+    );
+    let matched = incoming
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .any(|candidate| {
+            candidate == "*" || candidate.strip_prefix("W/").unwrap_or(candidate) == tag
+        });
+    let mut response = Response::from_parts(parts, Body::from(bytes));
+    response.headers_mut().insert(
+        header::ETAG,
+        HeaderValue::from_str(&format!("W/{tag}")).expect("base64 ETag"),
+    );
+    if matched {
         *response.status_mut() = StatusCode::NOT_MODIFIED;
         *response.body_mut() = Body::empty();
-        response.headers_mut().remove(header::CONTENT_TYPE);
         response.headers_mut().remove(header::CONTENT_LENGTH);
-        response
-            .extensions_mut()
-            .remove::<crate::object_response::ObjectResponse>();
-    } else {
-        response.headers_mut().insert(header::ETAG, etag);
     }
     response
 }

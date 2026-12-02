@@ -53,6 +53,8 @@ JSON 正文用 `json_body = "参数名"` 声明绑定名称；`document = false`
 
 `params`、`responses`、`request_body` 和 `tag` 使用 utoipa 语法。Feature 的 `openapi()` 只补充 schema 和标签，路径由端点集合生成。
 
+需要和 NetEngine 的同一端点共用请求限流时，为 `queue_limit_method_router` 提供该 MVC 动作的完整显示名称，并让两端使用相同的 Redis 锁库和前缀。例如管理端创建角色的标识为 `Admin.WebAPI.Controllers.RoleController.CreateRole (Admin.WebAPI)`。
+
 ## 为端点提供服务
 
 在资源工厂中注册应用服务能力；Feature 通过 `validate_resources` 声明依赖；处理器从 `app_state.services()` 取得服务契约。完整步骤见[业务模块与服务装配](database-modules.md)。

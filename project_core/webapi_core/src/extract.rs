@@ -110,15 +110,11 @@ impl<T> IntoResponse for Json<T>
 where
     T: Serialize,
 {
-    /// 保留 HTTP 对象结果；缓存或 ETag 启用时另按内部 JSON 规则生成快照。
+    /// 保留控制器 JSON 供响应和缓存共用。
     fn into_response(self) -> Response {
         let mut bytes = Vec::new();
         match common::json_helper::write_controller_json(&mut bytes, &self.0) {
-            Ok(()) => crate::object_response::ObjectResponse {
-                json: bytes.into(),
-                internal_json: crate::object_response::ObjectResponse::internal_json(&self.0),
-            }
-            .into_response(),
+            Ok(()) => crate::object_response::ObjectResponse { json: bytes.into() }.into_response(),
             Err(error) => {
                 crate::error::internal_error_response(&format!("响应对象序列化失败: {error}"))
             }

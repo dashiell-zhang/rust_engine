@@ -4,7 +4,7 @@ use serde::{
     de::{self, MapAccess, Visitor},
 };
 
-/// 文件协议沿用 NetEngine 的驼峰字段、字符串 long 和带偏移的秒级时间。
+/// 文件协议沿用 NetEngine 的驼峰字段、字符串 long 和带偏移的百纳秒时间。
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct FileLine<'a> {
@@ -26,7 +26,11 @@ fn serialize_id<S: Serializer>(id: &i64, serializer: S) -> Result<S::Ok, S::Erro
 }
 
 fn serialize_time<S: Serializer>(time: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
-    serializer.collect_str(&time.format("%Y/%m/%d %H:%M:%S %:z"))
+    serializer.serialize_str(&format!(
+        "{}.{:07}+00:00",
+        time.format("%Y-%m-%dT%H:%M:%S"),
+        time.timestamp_subsec_nanos() / 100
+    ))
 }
 
 pub(crate) struct DatabaseFileLogLine {

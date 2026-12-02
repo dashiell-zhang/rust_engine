@@ -1,5 +1,5 @@
 use crate::registry::{RegisteredTaskKind, TaskRegistry};
-use application_model::events::TaskSettingChangedEvent;
+use application_model::events::TASK_SETTING_CHANGED;
 use event_bus::{CancellationToken, EventListenerRegistry};
 use queue_task_database::{
     ARGS_DEFAULT_PARAMETER, QueueTaskStore, TaskSettingDefinition, task_setting,
@@ -56,9 +56,10 @@ impl TaskRuntimeConfiguration {
         listeners: &mut EventListenerRegistry,
     ) -> Result<(), String> {
         let changed = self.changed.clone();
-        listeners.subscribe::<TaskSettingChangedEvent, _, _>(
+        listeners.subscribe_notification(
+            TASK_SETTING_CHANGED,
             "task-service.settings-changed",
-            move |_, _| {
+            move |_| {
                 // notify_one 在同步期间至多保留一个待处理通知。
                 changed.notify_one();
                 std::future::ready(Ok(()))

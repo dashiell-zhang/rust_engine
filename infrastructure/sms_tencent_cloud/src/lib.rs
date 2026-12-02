@@ -131,9 +131,10 @@ impl TencentSmsSender {
     }
 }
 
-impl TencentSmsSender {
-    /// 执行一次 SDK 等价请求；提供商边界将异常转换为 false。
-    async fn send_request(&self, request: SendSmsRequest) -> Result<(), AppError> {
+#[async_trait]
+impl AppSmsSender for TencentSmsSender {
+    /// 提供商确认受理后返回，由队列管理失败重试。
+    async fn send_sms(&self, request: SendSmsRequest) -> Result<(), AppError> {
         self.validate_settings()?;
         let body = self.build_request_body(&request)?;
         let timestamp = current_unix_timestamp();
@@ -153,13 +154,19 @@ impl TencentSmsSender {
             .body(body)
             .send()
             .await
-            .map_err(|error| AppError::internal(format!("腾讯云短信请求失败: {error}")))?;
+            .map_err(|error| {
+                if error.is_timeout() {
+                    AppError::internal("腾讯云短信请求超时")
+                } else {
+                    AppError::internal("腾讯云短信请求失败")
+                }
+            })?;
 
         let status = response.status();
         let body = response
             .text()
             .await
-            .map_err(|error| AppError::internal(format!("腾讯云短信响应读取失败: {error}")))?;
+            .map_err(|_| AppError::internal("腾讯云短信响应读取失败"))?;
 
         if status != reqwest::StatusCode::OK {
             return Err(AppError::internal(format!(
@@ -168,18 +175,7 @@ impl TencentSmsSender {
         }
         let payload: TencentSmsResponseEnvelope = serde_json::from_str(&body)
             .map_err(|_| AppError::internal("腾讯云短信响应格式无效"))?;
-        if payload.response.error.is_some() {
-            return Err(AppError::internal("腾讯云短信 API 返回错误"));
-        }
-        // 源代码不读取 SendStatusSet；号码级业务失败不转换为异常。
-        Ok(())
-    }
-}
-
-#[async_trait]
-impl AppSmsSender for TencentSmsSender {
-    async fn send_sms(&self, request: SendSmsRequest) -> Result<bool, AppError> {
-        Ok(self.send_request(request).await.is_ok())
+        payload.response.ensure_accepted()
     }
 }
 
@@ -218,9 +214,36 @@ struct TencentSmsResponseEnvelope {
 /// 腾讯云短信响应
 #[derive(Deserialize)]
 struct TencentSmsResponse {
-    /// API 错误对象；号码级 SendStatusSet 不参与此判断。
+    #[serde(rename = "SendStatusSet")]
+    send_status_set: Option<Vec<Option<SendStatus>>>,
+    /// 账户或请求级错误。
     #[serde(rename = "Error")]
     error: Option<serde_json::Value>,
+}
+
+#[derive(Deserialize)]
+struct SendStatus {
+    #[serde(rename = "Code")]
+    code: Option<String>,
+}
+
+impl TencentSmsResponse {
+    fn ensure_accepted(&self) -> Result<(), AppError> {
+        if self.error.is_some() {
+            return Err(AppError::internal("腾讯云短信 API 返回错误"));
+        }
+        let statuses = self.send_status_set.as_deref().unwrap_or_default();
+        let [status] = statuses else {
+            return Err(AppError::internal(
+                "腾讯云短信提交失败，响应中缺少单个接收号码的发送状态",
+            ));
+        };
+        let code = status.as_ref().and_then(|item| item.code.as_deref());
+        if code != Some("Ok") {
+            return Err(AppError::internal("腾讯云短信未获受理"));
+        }
+        Ok(())
+    }
 }
 
 /// 获取默认腾讯云 endpoint
@@ -259,4 +282,27 @@ fn sha256_hex(value: &[u8]) -> String {
 /// 十六进制小写编码
 fn hex_lower(value: &[u8]) -> String {
     value.iter().map(|item| format!("{item:02x}")).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_explicit_acceptance_succeeds() {
+        let accepted: TencentSmsResponse =
+            serde_json::from_str(r#"{"SendStatusSet":[{"Code":"Ok"}]}"#).unwrap();
+        assert!(accepted.ensure_accepted().is_ok());
+        for rejected in [
+            r#"{"SendStatusSet":[{"Code":"OK"}]}"#,
+            r#"{"SendStatusSet":[{"Code":"Ok"},{"Code":"Ok"}]}"#,
+            r#"{"SendStatusSet":[null]}"#,
+            r#"{"SendStatusSet":[]}"#,
+            r#"{}"#,
+            r#"{"SendStatusSet":[{"Code":"Ok"}],"Error":{}}"#,
+        ] {
+            let submission: TencentSmsResponse = serde_json::from_str(rejected).unwrap();
+            assert!(submission.ensure_accepted().is_err());
+        }
+    }
 }

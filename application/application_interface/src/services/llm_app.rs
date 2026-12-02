@@ -30,19 +30,14 @@ pub trait LlmAppService: Send + Sync {
         llm_app_id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError>;
-    async fn test_llm_app(
-        &self,
-        actor_user_id: i64,
-        request: TestLlmAppRequest,
-    ) -> Result<TestLlmAppResult, AppError>;
+    async fn test_llm_app(&self, request: TestLlmAppRequest) -> Result<TestLlmAppResult, AppError>;
 
     /// 管理端试用的取消覆盖模型读取、模板处理和提供商调用。
     async fn test_llm_app_with_cancellation(
         &self,
-        actor_user_id: i64,
         request: TestLlmAppRequest,
         token: common::cancellation::CancellationToken,
     ) -> Result<TestLlmAppResult, AppError> {
-        common::cancellation::run(&token, self.test_llm_app(actor_user_id, request)).await
+        common::cancellation::run(&token, self.test_llm_app(request)).await
     }
 }

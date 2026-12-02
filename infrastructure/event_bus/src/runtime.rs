@@ -19,7 +19,26 @@ impl PreparedEventBus {
         options: EventBusOptions,
         stopping: &CancellationToken,
     ) -> EventResult<Self> {
+        Self::prepare_for_listeners(transport, options, stopping, true).await
+    }
+
+    pub async fn prepare_for_listeners(
+        transport: Arc<dyn EventTransport>,
+        options: EventBusOptions,
+        stopping: &CancellationToken,
+        has_listeners: bool,
+    ) -> EventResult<Self> {
         options.validate()?;
+        if stopping.is_cancelled() {
+            return Err("事件总线启动已取消".into());
+        }
+        if !has_listeners {
+            return Ok(Self {
+                transport,
+                options,
+                position: String::new(),
+            });
+        }
         loop {
             let result = transport.position_with_cancellation(stopping).await;
             if stopping.is_cancelled() {
@@ -56,6 +75,11 @@ impl PreparedEventBus {
         }
     }
     async fn run(mut self, registry: EventListenerRegistry, stopping: CancellationToken) {
+        if registry.listeners.is_empty() {
+            stopping.cancelled().await;
+            return;
+        }
+        let mut dispatches = tokio::task::JoinSet::new();
         let mut last_read = Utc::now();
         loop {
             let result = self
@@ -63,8 +87,9 @@ impl PreparedEventBus {
                 .read_with_cancellation(&self.position, self.options.batch_size, &stopping)
                 .await;
             if stopping.is_cancelled() {
-                return;
+                break;
             }
+            while dispatches.try_join_next().is_some() {}
             match result {
                 Ok(records) => {
                     let now = Utc::now();
@@ -76,11 +101,11 @@ impl PreparedEventBus {
                     last_read = now;
                     let full = records.len() == self.options.batch_size;
                     for record in records {
-                        dispatch(&record, &registry, &self.options, &stopping).await;
                         if stopping.is_cancelled() {
-                            return;
+                            break;
                         }
-                        self.position = record.position;
+                        self.position = record.position.clone();
+                        dispatch(record, &registry, &self.options, &stopping, &mut dispatches);
                     }
                     if full {
                         continue;
@@ -90,81 +115,47 @@ impl PreparedEventBus {
                     tracing::error!(target: "event_bus.read", %error, position = %self.position, "保留事件游标并重试")
                 }
             }
-            tokio::select! { _ = stopping.cancelled() => return,
+            tokio::select! { _ = stopping.cancelled() => break,
             _ = sleep(Duration::from_millis(self.options.poll_interval_milliseconds)) => {} }
         }
+        while dispatches.join_next().await.is_some() {}
     }
 }
 
-/// 保存已成功监听的进度，只重试失败监听；同一进程按记录顺序派发。
-async fn dispatch(
-    record: &EventRecord,
+/// 各监听独立执行；游标在派发后推进，监听失败只记录一次。
+fn dispatch(
+    record: EventRecord,
     registry: &EventListenerRegistry,
     options: &EventBusOptions,
     stopping: &CancellationToken,
+    tasks: &mut tokio::task::JoinSet<()>,
 ) {
-    let Some(message) = &record.message else {
+    let Some(message) = record.message else {
         return;
     };
     let Some(listeners) = registry.listeners.get(&message.event_name) else {
         return;
     };
-    let event_token = stopping.child_token();
-    let mut pending = (0..listeners.len()).collect::<Vec<_>>();
-    let dispatch = async {
-        while !pending.is_empty() {
-            let mut failed = Vec::new();
-            for index in pending.drain(..) {
-                if event_token.is_cancelled() {
-                    return;
-                }
-                let listener = &listeners[index];
-                let invocation = std::panic::AssertUnwindSafe(async {
-                    (listener.invoke)(message.payload.clone(), event_token.clone()).await
-                })
-                .catch_unwind()
-                .await;
-                let result = invocation.unwrap_or_else(|panic| {
-                    let detail = panic
-                        .downcast_ref::<String>()
-                        .map(String::as_str)
-                        .or_else(|| panic.downcast_ref::<&str>().copied())
-                        .unwrap_or("未知 panic");
-                    Err(format!("事件监听 panic: {detail}"))
-                });
-                if let Err(error) = result {
-                    tracing::error!(target: "event_bus.dispatch", %error, event_id = %message.event_id, handler = %listener.identity, "事件监听失败，将重试");
-                    failed.push(index);
-                }
-            }
-            pending = failed;
-            if !pending.is_empty() {
-                tokio::select! { _ = event_token.cancelled() => return,
-                _ = sleep(Duration::from_millis(options.retry_interval_milliseconds)) => {} }
-            }
-        }
-    };
-    tokio::pin!(dispatch);
-    tokio::select! {
-        biased;
-        _ = stopping.cancelled() => { event_token.cancel(); dispatch.await; }
-        _ = expires(record.published_at, options.retention_milliseconds) => {
-            event_token.cancel();
-            tracing::warn!(target: "event_bus.dispatch", event_id = %message.event_id, "事件到期，取消剩余监听");
-            // 监听通过令牌协作退出；不得在调用结束前释放它拥有的资源。
-            dispatch.await;
-        }
-        _ = &mut dispatch => {}
+    if (Utc::now() - record.published_at).num_milliseconds()
+        >= options.retention_milliseconds as i64
+    {
+        tracing::warn!(target: "event_bus.dispatch", event_id = %message.event_id, "跳过已到期事件");
+        return;
     }
-}
-async fn expires(published: DateTime<Utc>, retention: u64) {
-    loop {
-        let age = (Utc::now() - published).num_milliseconds().max(0) as u64;
-        let remaining = retention.saturating_sub(age);
-        if remaining == 0 {
-            return;
-        }
-        sleep(Duration::from_millis(remaining.min(4_294_967_294))).await;
+    for listener in listeners {
+        let invoke = listener.invoke.clone();
+        let identity = listener.identity.clone();
+        let payload = message.payload.clone();
+        let event_id = message.event_id;
+        let token = stopping.child_token();
+        tasks.spawn(async move {
+            if token.is_cancelled() { return; }
+            match std::panic::AssertUnwindSafe(async { invoke(payload, token).await }).catch_unwind().await {
+                Ok(Ok(())) => {}
+                Ok(Err(error)) => tracing::error!(target: "event_bus.dispatch", %error, %event_id, %identity, "事件监听失败"),
+                Err(_) => tracing::error!(target: "event_bus.dispatch", %event_id, %identity, "事件监听 panic"),
+            }
+        });
     }
 }
 async fn cleanup(

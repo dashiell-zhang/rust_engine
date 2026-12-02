@@ -1,3 +1,15 @@
+//! 短信网关的注入接口。模板数据来自业务用例；网关应在平台确认受理后才返回成功。
+//! 发送任务通过调用者传播错误，由队列统一决定下一次尝试。
+//!
+//! ```
+//! use sms::{AppSmsSender, SendSmsRequest};
+//! use common::app_error::AppError;
+//!
+//! async fn submit(sender: &dyn AppSmsSender, request: SendSmsRequest) -> Result<(), AppError> {
+//!     sender.send_sms(request).await
+//! }
+//! ```
+
 use async_trait::async_trait;
 use common::app_error::AppError;
 use indexmap::IndexMap;
@@ -22,6 +34,6 @@ pub struct SendSmsRequest {
 /// 通用短信发送契约
 #[async_trait]
 pub trait AppSmsSender: Send + Sync {
-    /// 发送短信；内置提供商将发送异常转换为 false，应用层不据此触发重试。
-    async fn send_sms(&self, request: SendSmsRequest) -> Result<bool, AppError>;
+    /// 发送短信；仅在提供商确认受理后成功返回。
+    async fn send_sms(&self, request: SendSmsRequest) -> Result<(), AppError>;
 }

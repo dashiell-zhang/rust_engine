@@ -42,11 +42,7 @@ impl application_interface::services::llm_app::LlmAppService
     ) -> Result<bool, AppError> {
         crate::llm::app_service::LlmAppService::delete_llm_app(self, llm_app_id, current_user).await
     }
-    async fn test_llm_app(
-        &self,
-        actor_user_id: i64,
-        request: TestLlmAppRequest,
-    ) -> Result<TestLlmAppResult, AppError> {
-        crate::llm::app_service::LlmAppService::test_llm_app(self, actor_user_id, request).await
+    async fn test_llm_app(&self, request: TestLlmAppRequest) -> Result<TestLlmAppResult, AppError> {
+        crate::llm::app_service::LlmAppService::test_llm_app(self, request).await
     }
 }

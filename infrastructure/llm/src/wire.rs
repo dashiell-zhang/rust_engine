@@ -8,9 +8,6 @@ use serde::{
 use std::fmt;
 type Error = de::value::Error;
 
-// 三种提供商沿用 System.Text.Json 的默认上限；对象和数组各占一层。
-const MAX_DEPTH: usize = 64;
-
 /// 引用类型集合允许 null；只有实际访问元素时才失败，不能提前否定被覆盖或未使用的集合。
 pub(crate) fn require_object<T>(value: Option<T>) -> Result<T, crate::LlmError> {
     value.ok_or_else(|| {
@@ -42,6 +39,17 @@ impl ErrorValue {
         }
     }
 
+    pub(crate) fn code_property(&self) -> Option<String> {
+        let Value::Object(entries) = &self.0 else {
+            return None;
+        };
+        match &entries.iter().rfind(|(key, _)| key == "code")?.1 {
+            Value::Number(value) => Some(value.to_string()),
+            Value::String(value) => Some(value.clone()),
+            _ => None,
+        }
+    }
+
     /// JsonElement.TryGetProperty 按原始大小写查找，并使用最后一个同名属性。
     pub(crate) fn string_property(&self, name: &str) -> Option<&str> {
         let Value::Object(entries) = &self.0 else {
@@ -54,19 +62,8 @@ impl ErrorValue {
     }
 }
 
-struct ValueVisitor {
-    depth: usize,
-}
-
-impl ValueVisitor {
-    fn check_container<E: de::Error>(&self) -> Result<(), E> {
-        if self.depth >= MAX_DEPTH {
-            Err(E::custom(format!("JSON 嵌套深度不能超过 {MAX_DEPTH}")))
-        } else {
-            Ok(())
-        }
-    }
-}
+// 提供商响应只在 Rust 客户端内解码，使用 serde_json 自身的递归保护。
+struct ValueVisitor;
 
 impl<'de> DeserializeSeed<'de> for ValueVisitor {
     type Value = Value;
@@ -108,11 +105,8 @@ impl<'de> Visitor<'de> for ValueVisitor {
         Ok(Value::String(v))
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Value, A::Error> {
-        self.check_container()?;
         let mut items = Vec::new();
-        while let Some(item) = seq.next_element_seed(ValueVisitor {
-            depth: self.depth + 1,
-        })? {
+        while let Some(item) = seq.next_element_seed(ValueVisitor)? {
             items.push(item);
         }
         Ok(Value::Array(items))
@@ -127,19 +121,13 @@ impl<'de> Visitor<'de> for ValueVisitor {
                 .map(Value::Number)
                 .map_err(de::Error::custom);
         }
-        self.check_container()?;
         let mut fields = Vec::new();
         let mut pending = first?;
         while let Some(key) = pending {
             let Key::Property(key) = key else {
                 return Err(de::Error::custom("JSON 属性协议无效"));
             };
-            fields.push((
-                key,
-                map.next_value_seed(ValueVisitor {
-                    depth: self.depth + 1,
-                })?,
-            ));
+            fields.push((key, map.next_value_seed(ValueVisitor)?));
             pending = map.next_key()?;
         }
         Ok(Value::Object(fields))
@@ -147,7 +135,7 @@ impl<'de> Visitor<'de> for ValueVisitor {
 }
 impl<'de> Deserialize<'de> for Value {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        ValueVisitor { depth: 0 }.deserialize(d)
+        ValueVisitor.deserialize(d)
     }
 }
 

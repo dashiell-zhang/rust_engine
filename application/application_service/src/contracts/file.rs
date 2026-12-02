@@ -28,20 +28,20 @@ impl application_interface::services::file::FileService for crate::file::service
     async fn get_file_relative_path(&self, file_id: i64) -> Result<String, AppError> {
         crate::file::service::FileService::get_file_relative_path(self, file_id).await
     }
-    async fn bind_files(
+    async fn sync_cover_files(
         &self,
         business: &str,
-        sign: &str,
         upload_key: i64,
         business_id: i64,
+        removed_cover_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        crate::file::service::FileService::bind_files(
+        crate::file::service::FileService::sync_cover_files(
             self,
             business,
-            sign,
             upload_key,
             business_id,
+            removed_cover_file_ids,
             current_user,
         )
         .await

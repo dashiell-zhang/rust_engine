@@ -56,6 +56,9 @@ pub struct DeleteLinkQuery {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct LinkDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// 友情链接 ID
     pub id: String,
 
@@ -79,6 +82,13 @@ pub struct LinkDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.Site.Link.EditLinkDto")]
 pub struct EditLinkDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 名称
     #[json(required = "名称不可以空")]
     pub name: String,

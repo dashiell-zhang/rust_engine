@@ -25,6 +25,9 @@ pub enum CacheComponent {
 
     /// Redis 缓存
     Redis,
+
+    /// 与 ASP.NET Core 共享 Redis 哈希缓存。
+    RedisHash,
 }
 
 /// 数据库配置

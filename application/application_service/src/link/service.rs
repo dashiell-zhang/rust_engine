@@ -176,6 +176,7 @@ impl<'a> LinkService<'a> {
             return Err(AppError::bad_request("无效的 linkId"));
         };
 
+        repository_core::versioned::ensure_row_version(&model.row_version, dto.row_version)?;
         let before_log = json!({
             "id": model.id,
             "name": model.name,
@@ -190,7 +191,7 @@ impl<'a> LinkService<'a> {
         let updated_model = active
             .update_versioned(self.context.db)
             .await
-            .map_err(|e| AppError::internal(format!("更新链接失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
         write_data_update_log(
             self.context,
@@ -244,7 +245,7 @@ impl<'a> LinkService<'a> {
         active
             .update_versioned(self.context.db)
             .await
-            .map_err(|e| AppError::internal(format!("删除链接失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
         write_data_update_log(
             self.context,
@@ -280,6 +281,7 @@ fn validate_edit_link(dto: &EditLinkDto) -> Result<(), AppError> {
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "link::Entity")]
 struct LinkDetails {
+    row_version: String,
     id: i64,
     name: String,
     url: String,
@@ -290,6 +292,7 @@ struct LinkDetails {
 /// 将友链详情投影转换为返回模型
 fn to_link_dto(model: LinkDetails) -> LinkDto {
     LinkDto {
+        row_version: repository_core::versioned::row_version_number(&model.row_version),
         id: model.id.to_string(),
         name: model.name,
         url: model.url,

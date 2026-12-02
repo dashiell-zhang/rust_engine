@@ -107,7 +107,6 @@ connection = "redis://127.0.0.1:6379/0"
 scope = "NetEngine:Development"
 retention_milliseconds = 3600000
 poll_interval_milliseconds = 1000
-retry_interval_milliseconds = 1000
 cleanup_interval_milliseconds = 60000
 batch_size = 100
 

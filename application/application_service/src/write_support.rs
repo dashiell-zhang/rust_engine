@@ -179,3 +179,37 @@ pub async fn begin_transaction(db: &DatabaseConnection) -> Result<DatabaseTransa
         .await
         .map_err(|error| AppError::internal(format!("开启事务失败: {error}")))
 }
+
+/// 栏目引用和角色分配需要检测跨行的并发变更。
+pub(crate) async fn begin_serializable(
+    db: &DatabaseConnection,
+) -> Result<DatabaseTransaction, AppError> {
+    db.begin_with_config(Some(sea_orm::IsolationLevel::Serializable), None)
+        .await
+        .map_err(|error| AppError::internal(format!("开启串行化事务失败: {error}")))
+}
+
+pub(crate) const ROLE_ASSIGNMENT_LOCK: &str = "User:RoleAssignments";
+
+pub(crate) fn phone_lock_key(phone: &str) -> String {
+    format!("User:Phone:{phone}")
+}
+
+/// 锁名包含业务手机号，不能将提供程序的原始错误传给日志或客户端。
+pub(crate) fn phone_lock_error(error: distributed_lock::LockError) -> AppError {
+    AppError::internal(match error {
+        distributed_lock::LockError::Timeout { .. } => "等待手机号操作锁超时",
+        _ => "手机号操作锁不可用",
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn phone_lock_error_omits_key() {
+        let error = super::phone_lock_error(distributed_lock::LockError::Timeout {
+            key: "VerifyPhone_private-test-value".into(),
+        });
+        assert_eq!(error.message(), "等待手机号操作锁超时");
+    }
+}

@@ -1,0 +1,10 @@
+[
+  {
+    "kind": "Sql",
+    "value": "ALTER TABLE \"EventBusMessage\" ALTER COLUMN \"Payload\" DROP NOT NULL"
+  },
+  {
+    "kind": "Sql",
+    "value": "COMMENT ON COLUMN \"EventBusMessage\".\"Payload\" IS E'事件参数的 JSON 文本，无参数时为数据库 NULL'"
+  }
+]

@@ -46,8 +46,7 @@ impl<'a> LlmConversationManageService<'a> {
         {
             let pattern = repository_core::extensions::contains_pattern(keyword);
             // 先命中关联应用 再回查会话表 以对齐按应用编码和名称检索的语义
-            let matched_llm_app_ids = llm_app::Entity::find()
-                .not_deleted(llm_app::Column::DeleteTime)
+            let matched_llm_app_ids = llm_app::Entity::find_with_deleted()
                 .filter(
                     llm_app::Column::Code
                         .like(pattern.clone())
@@ -109,9 +108,8 @@ impl<'a> LlmConversationManageService<'a> {
         let llm_apps = if llm_app_ids.is_empty() {
             vec![]
         } else {
-            llm_app::Entity::find()
+            llm_app::Entity::find_with_deleted()
                 .filter(llm_app::Column::Id.is_in(llm_app_ids))
-                .not_deleted(llm_app::Column::DeleteTime)
                 .all(self.read_db)
                 .await
                 .map_err(|error| AppError::internal(format!("查询 LLM 应用配置失败: {error}")))?

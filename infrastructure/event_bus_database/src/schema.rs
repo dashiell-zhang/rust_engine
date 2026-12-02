@@ -58,9 +58,9 @@ pub fn model_snapshot() -> Result<repository_core::migration::model::ModelSnapsh
                 )
                 .col(
                     ColumnDef::new(Alias::new("Payload"))
-                        .comment("使用统一约定序列化的事件参数")
+                        .comment("事件参数的 JSON 文本，无参数时为数据库 NULL")
                         .text()
-                        .not_null(),
+                        .null(),
                 );
         }
         table

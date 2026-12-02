@@ -25,6 +25,10 @@ impl Payload {
         self.0.insert(key, Field::Generated(value));
     }
 
+    pub(crate) fn remove(&mut self, key: &str) {
+        self.0.shift_remove(key);
+    }
+
     pub(crate) fn contains_key(&self, key: &str) -> bool {
         self.0.contains_key(key)
     }

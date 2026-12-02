@@ -47,6 +47,8 @@ public_base_url = "https://files.example.com/"
 
 任务服务通过 `sms.component` 选择 `aliyun`（默认）或 `tencent`，在 `sms.aliyun` 或 `sms.tencent` 中设置凭据和提供商参数。腾讯云组件在号码前拼接 `+86`，调用方传入国内号码。
 
+例如选择腾讯云时，在任务宿主设置 `APP__SMS__COMPONENT=tencent`，并通过环境配置 `APP__SMS__TENCENT__APP_ID`、`APP__SMS__TENCENT__SECRET_ID` 和 `APP__SMS__TENCENT__SECRET_KEY`。两个 WebAPI 的业务代码可事务入队，发送凭据只需要配置在执行该任务的宿主。
+
 SMTP 示例：
 
 ```toml

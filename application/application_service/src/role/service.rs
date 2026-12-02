@@ -5,7 +5,8 @@ use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
 use sea_orm::{
     ColumnTrait, DbErr, DerivePartialModel, IntoActiveModel, PaginatorTrait, PartialModelTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, prelude::DateTimeWithTimeZone, sea_query::Condition,
+    QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, prelude::DateTimeWithTimeZone,
+    sea_query::Condition,
 };
 
 use application_interface::error::AppError;
@@ -177,6 +178,7 @@ impl<'a> RoleService<'a> {
                 .await
                 .map_err(to_app_error)?
                 .ok_or_else(|| AppError::bad_request("角色不存在无法编辑"))?;
+            repository_core::versioned::ensure_row_version(&model.row_version, dto.row_version)?;
             // EF 对相同值赋值不会产生 UPDATE，保留原 xmin。
             if model.code != dto.code || model.name != dto.name || model.remark != dto.remark {
                 let mut active = model.into_active_model();
@@ -186,7 +188,7 @@ impl<'a> RoleService<'a> {
                 active
                     .update_versioned(self.context.app.db)
                     .await
-                    .map_err(|error| AppError::internal(format!("更新角色失败: {error}")))?;
+                    .map_err(repository_core::versioned::write_error)?;
             }
             Ok(true)
         }
@@ -197,29 +199,47 @@ impl<'a> RoleService<'a> {
 
     /// 删除角色；只软删除角色，不清理其授权或其他关联。
     pub async fn delete_role(&self, role_id: i64) -> Result<bool, AppError> {
+        let _assignment = self
+            .context
+            .role_code_lock
+            .lock(
+                crate::write_support::ROLE_ASSIGNMENT_LOCK,
+                std::time::Duration::ZERO,
+                1,
+            )
+            .await?;
+        let tx = crate::write_support::begin_serializable(self.context.app.db).await?;
+        let Some(model) = role::Entity::find_by_id(role_id)
+            .one(&tx)
+            .await
+            .map_err(to_app_error)?
+        else {
+            return Ok(true);
+        };
         if user_role::Entity::find()
             .filter(user_role::Column::RoleId.eq(role_id))
-            .not_deleted(user_role::Column::DeleteTime)
-            .one(self.context.app.db)
+            .filter(
+                user_role::Column::UserId.in_subquery(
+                    repository::user::Entity::find()
+                        .select_only()
+                        .column(repository::user::Column::Id)
+                        .into_query(),
+                ),
+            )
+            .one(&tx)
             .await
             .map_err(to_app_error)?
             .is_some()
         {
             return Err(AppError::bad_request("当前角色下存在人员信息，无法删除！"));
         }
-        if let Some(model) = role::Entity::find_by_id(role_id)
-            .not_deleted(role::Column::DeleteTime)
-            .one(self.context.app.db)
+        let mut active = model.into_active_model();
+        active.delete_time = Set(Some(Utc::now().into()));
+        active
+            .update_versioned(&tx)
             .await
-            .map_err(to_app_error)?
-        {
-            let mut active = model.into_active_model();
-            active.delete_time = Set(Some(Utc::now().into()));
-            active
-                .update_versioned(self.context.app.db)
-                .await
-                .map_err(|error| AppError::internal(format!("删除角色失败: {error}")))?;
-        }
+            .map_err(repository_core::versioned::write_error)?;
+        tx.commit().await.map_err(to_app_error)?;
         Ok(true)
     }
 
@@ -289,7 +309,7 @@ impl<'a> RoleService<'a> {
             active
                 .update_versioned(self.context.app.db)
                 .await
-                .map_err(|error| AppError::internal(format!("取消角色功能失败: {error}")))?;
+                .map_err(repository_core::versioned::write_error)?;
         }
         Ok(true)
     }
@@ -317,6 +337,7 @@ impl<'a> RoleService<'a> {
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "role::Entity")]
 struct RoleDetails {
+    row_version: String,
     id: i64,
     code: String,
     name: String,
@@ -327,6 +348,7 @@ struct RoleDetails {
 /// 将角色详情投影组装为返回模型
 fn build_role_dto(model: RoleDetails) -> RoleDto {
     RoleDto {
+        row_version: repository_core::versioned::row_version_number(&model.row_version),
         id: model.id.to_string(),
         code: model.code,
         name: model.name,

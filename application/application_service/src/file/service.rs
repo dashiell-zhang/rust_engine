@@ -251,33 +251,39 @@ impl<'a> FileService<'a> {
     }
 
     /// 将上传批次文件绑定到正式业务记录
-    pub async fn bind_files(
+    pub async fn sync_cover_files(
         &self,
         business: &str,
-        sign: &str,
         upload_key: i64,
         business_id: i64,
+        removed_cover_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        self.bind_files_with_connection(
-            self.context.app.db,
-            business,
-            sign,
-            upload_key,
-            business_id,
-            current_user,
-        )
-        .await
+        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let affected = self
+            .sync_cover_files_with_connection(
+                &tx,
+                business,
+                upload_key,
+                business_id,
+                removed_cover_file_ids,
+                current_user,
+            )
+            .await?;
+        tx.commit()
+            .await
+            .map_err(repository_core::versioned::write_error)?;
+        Ok(affected)
     }
 
     /// 使用指定连接将上传批次文件绑定到正式业务记录
-    pub(crate) async fn bind_files_with_connection<C>(
+    pub(crate) async fn sync_cover_files_with_connection<C>(
         &self,
         db: &C,
         business: &str,
-        sign: &str,
         upload_key: i64,
         business_id: i64,
+        removed_cover_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError>
     where
@@ -285,24 +291,27 @@ impl<'a> FileService<'a> {
     {
         validate_business(business)?;
 
-        if sign.trim().is_empty() {
-            return Err(AppError::bad_request("sign 不可以空"));
-        }
-
         if business_id <= 0 {
             return Err(AppError::bad_request("无效的 businessId"));
-        }
-
-        if upload_key == business_id {
-            return Ok(0);
         }
 
         let models = file::Entity::find()
             .not_deleted(file::Column::DeleteTime)
             .filter(file::Column::Table.eq(business.trim()))
-            .filter(file::Column::Sign.eq(sign.trim()))
-            .filter(file::Column::TableId.eq(upload_key))
-            .filter(file::Column::CreateUserId.eq(current_user.user_id))
+            .filter(file::Column::Sign.eq("cover"))
+            .filter(
+                Condition::any()
+                    .add_option((upload_key != business_id).then(|| {
+                        Condition::all()
+                            .add(file::Column::TableId.eq(upload_key))
+                            .add(file::Column::CreateUserId.eq(current_user.user_id))
+                    }))
+                    .add(
+                        Condition::all()
+                            .add(file::Column::TableId.eq(business_id))
+                            .add(file::Column::Id.is_in(removed_cover_file_ids.iter().copied())),
+                    ),
+            )
             .order_by_asc(file::Column::Id)
             .all(db)
             .await
@@ -311,8 +320,17 @@ impl<'a> FileService<'a> {
         let mut affected = 0;
 
         for model in models {
+            let removed = model.table_id == Some(business_id);
             let mut active = model.into_active_model();
-            active.table_id = Set(Some(business_id));
+            if removed {
+                apply_soft_delete_audit_fields(
+                    &mut active.delete_time,
+                    &mut active.delete_user_id,
+                    current_user,
+                );
+            } else {
+                active.table_id = Set(Some(business_id));
+            }
             active
                 .update_versioned(db)
                 .await
@@ -332,15 +350,21 @@ impl<'a> FileService<'a> {
         referenced_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        self.sync_content_files_with_connection(
-            self.context.app.db,
-            business,
-            upload_key,
-            business_id,
-            referenced_file_ids,
-            current_user,
-        )
-        .await
+        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let affected = self
+            .sync_content_files_with_connection(
+                &tx,
+                business,
+                upload_key,
+                business_id,
+                referenced_file_ids,
+                current_user,
+            )
+            .await?;
+        tx.commit()
+            .await
+            .map_err(repository_core::versioned::write_error)?;
+        Ok(affected)
     }
 
     /// 使用指定连接根据正文实际引用同步文章正文文件
@@ -428,13 +452,14 @@ impl<'a> FileService<'a> {
         business_id: i64,
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        self.soft_delete_business_files_with_connection(
-            self.context.app.db,
-            business,
-            business_id,
-            current_user,
-        )
-        .await
+        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let affected = self
+            .soft_delete_business_files_with_connection(&tx, business, business_id, current_user)
+            .await?;
+        tx.commit()
+            .await
+            .map_err(repository_core::versioned::write_error)?;
+        Ok(affected)
     }
 
     /// 使用指定连接软删除正式业务记录关联的全部文件
@@ -720,5 +745,68 @@ fn file_list_query(business: &str, sign: Option<&str>) -> sea_orm::Select<file::
     match sign {
         Some(sign) => query.filter(file::Column::Sign.eq(sign)),
         None => query,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use application_runtime::context::AppContext;
+    use common::identifier_generator::IdentifierGenerator;
+    use sea_orm::{ConnectOptions, Database};
+
+    #[tokio::test]
+    #[ignore = "需要已迁移的测试 PostgreSQL，设置 TEST_DATABASE_URL 后运行"]
+    async fn bulk_file_changes_roll_back_after_second_write_fails() {
+        let mut options = ConnectOptions::new(std::env::var("TEST_DATABASE_URL").unwrap());
+        options.max_connections(1);
+        let db = Database::connect(options).await.unwrap();
+        db.execute_unprepared(r#"CREATE TEMP TABLE "StoredFile" (LIKE public."StoredFile", CONSTRAINT rollback_probe CHECK ("Id" <> 2 OR ("TableId" <> 88 AND "DeleteTime" IS NULL)))"#).await.unwrap();
+        db.execute_unprepared(r#"INSERT INTO pg_temp."StoredFile" ("Id","Name","Path","Table","TableId","Sign","Sort","CreateTime","CreateUserId","Length","IsPublicRead") SELECT id,'file','path','article',77,'cover',0,now(),1,0,false FROM generate_series(1,2) AS id"#).await.unwrap();
+        let generator = IdentifierGenerator::new(1, 1).unwrap();
+        let http = http_client::HttpClientFactory::new().unwrap();
+        let actor = CurrentUser {
+            user_id: 1,
+            token_id: None,
+        };
+        let service = FileService::new(FileContext {
+            app: AppContext {
+                db: &db,
+                id_generator: &generator,
+                current_user: Some(actor),
+            },
+            file_storage: None,
+            http_client_factory: &http,
+            root_path: "",
+            public_base_url: "",
+        });
+
+        let result = service
+            .sync_cover_files("article", 77, 88, &[], &actor)
+            .await;
+        assert!(result.unwrap_err().message().contains("rollback_probe"));
+        let first = file::Entity::find_by_id(1).one(&db).await.unwrap().unwrap();
+        assert_eq!(first.table_id, Some(77));
+        db.execute_unprepared(r#"UPDATE pg_temp."StoredFile" SET "Sign" = 'content-file'"#)
+            .await
+            .unwrap();
+        let result = service
+            .sync_content_files("article", 77, 88, &[1, 2], &actor)
+            .await;
+        assert!(result.unwrap_err().message().contains("rollback_probe"));
+        let first = file::Entity::find_by_id(1).one(&db).await.unwrap().unwrap();
+        assert_eq!(first.table_id, Some(77));
+
+        let result = service
+            .soft_delete_business_files("article", 77, &actor)
+            .await;
+        assert!(result.unwrap_err().message().contains("rollback_probe"));
+        assert!(
+            file::Entity::find_by_id(1)
+                .one(&db)
+                .await
+                .unwrap()
+                .is_some()
+        );
     }
 }

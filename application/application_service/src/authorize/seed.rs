@@ -6,7 +6,6 @@ use repository::{function, function_authorize, function_route, role, user, user_
 use repository_core::versioned::VersionedActiveModel;
 use sea_orm::{
     ColumnTrait, DatabaseTransaction, DbErr, IntoActiveModel, PaginatorTrait, QueryFilter, Set,
-    TransactionTrait,
 };
 use std::collections::HashMap;
 
@@ -14,10 +13,50 @@ impl AuthorizeService<'_> {
     /// 初始化是显式用例；所有恢复、绑定和授权操作必须一起提交。
     pub async fn init_data(
         &self,
-        seed: AuthorizeSeedData,
+        mut seed: AuthorizeSeedData,
     ) -> Result<AuthorizeSeedResult, AppError> {
-        let tx = self.context.app.db.begin().await.map_err(seed_error)?;
-        let result = self.apply_seed(&tx, seed).await.map_err(seed_error)?;
+        seed.admin_user.phone = seed.admin_user.phone.trim().to_owned();
+        let locks = self.context.authorize_lock;
+        let _roles = locks
+            .lock(
+                crate::write_support::ROLE_ASSIGNMENT_LOCK,
+                std::time::Duration::ZERO,
+                1,
+            )
+            .await?;
+        let phone = &seed.admin_user.phone;
+        let _phone = if phone.is_empty() {
+            None
+        } else {
+            Some(
+                locks
+                    .lock(
+                        &crate::write_support::phone_lock_key(phone),
+                        std::time::Duration::ZERO,
+                        1,
+                    )
+                    .await
+                    .map_err(crate::write_support::phone_lock_error)?,
+            )
+        };
+        let tx = crate::write_support::begin_serializable(self.context.app.db).await?;
+        let existing = user::Entity::find_with_deleted()
+            .filter(user::Column::UserName.eq(&seed.admin_user.user_name))
+            .one(&tx)
+            .await
+            .map_err(seed_error)?;
+        if !phone.is_empty() {
+            crate::user::service::ensure_phone_available(
+                &tx,
+                phone,
+                existing.as_ref().map(|user| user.id),
+            )
+            .await?;
+        }
+        let result = self
+            .apply_seed(&tx, seed, existing)
+            .await
+            .map_err(seed_error)?;
         tx.commit().await.map_err(seed_error)?;
         Ok(result)
     }
@@ -35,12 +74,9 @@ impl AuthorizeService<'_> {
         &self,
         tx: &DatabaseTransaction,
         seed: AuthorizeSeedData,
+        existing: Option<user::Model>,
     ) -> Result<AuthorizeSeedResult, DbErr> {
         // 查找包含软删除记录，重复执行恢复原记录，保留主键和创建审计。
-        let existing = user::Entity::find_with_deleted()
-            .filter(user::Column::UserName.eq(&seed.admin_user.user_name))
-            .one(tx)
-            .await?;
         let is_new = existing.is_none();
         let mut admin = match existing {
             Some(model) => model.into_active_model(),

@@ -224,28 +224,55 @@ impl OrderedJson {
 }
 /// 保留数字和字段顺序，同时拒绝任意层级的重复键。
 pub fn parse_unique_json(json: &str) -> Result<OrderedJson, serde_json::Error> {
-    fn convert(node: Value) -> Result<OrderedJson, serde_json::Error> {
-        Ok(match node {
-            Value::Object(fields) => {
-                let mut map = indexmap::IndexMap::with_capacity(fields.len());
-                for (key, value) in fields {
-                    if map.contains_key(&key) {
-                        return Err(de::Error::custom(format!("重复的 JSON 属性 {key}")));
-                    }
-                    map.insert(key, convert(value)?);
-                }
-                OrderedJson::Object(map)
-            }
-            Value::Array(items) | Value::QueryValues(items) => {
-                OrderedJson::Array(items.into_iter().map(convert).collect::<Result<_, _>>()?)
-            }
-            Value::Null => OrderedJson::Null,
-            Value::Bool(v) => OrderedJson::Bool(v),
-            Value::String(v) => OrderedJson::String(v),
-            Value::Number(v) => OrderedJson::Number(v),
-        })
+    ordered_value(serde_json::from_str(json)?).map_err(|error| match error {
+        OrderedJsonError::Syntax(error) => error,
+        OrderedJsonError::Duplicate(name) => de::Error::custom(format!("重复的 JSON 属性 {name}")),
+    })
+}
+
+pub enum OrderedJsonError {
+    Syntax(serde_json::Error),
+    Duplicate(String),
+}
+
+/// 对象配置先校验根类型，再检查对象内的重复字段。
+pub fn parse_ordered_object(
+    json: &str,
+) -> Result<Option<indexmap::IndexMap<String, OrderedJson>>, OrderedJsonError> {
+    let value = serde_json::from_str(json).map_err(OrderedJsonError::Syntax)?;
+    let Value::Object(fields) = value else {
+        return Ok(None);
+    };
+    ordered_fields(fields).map(Some)
+}
+
+fn ordered_value(node: Value) -> Result<OrderedJson, OrderedJsonError> {
+    Ok(match node {
+        Value::Object(fields) => OrderedJson::Object(ordered_fields(fields)?),
+        Value::Array(items) | Value::QueryValues(items) => OrderedJson::Array(
+            items
+                .into_iter()
+                .map(ordered_value)
+                .collect::<Result<_, _>>()?,
+        ),
+        Value::Null => OrderedJson::Null,
+        Value::Bool(v) => OrderedJson::Bool(v),
+        Value::String(v) => OrderedJson::String(v),
+        Value::Number(v) => OrderedJson::Number(v),
+    })
+}
+
+fn ordered_fields(
+    fields: Vec<(String, Value)>,
+) -> Result<indexmap::IndexMap<String, OrderedJson>, OrderedJsonError> {
+    let mut map = indexmap::IndexMap::with_capacity(fields.len());
+    for (key, value) in fields {
+        if map.contains_key(&key) {
+            return Err(OrderedJsonError::Duplicate(key));
+        }
+        map.insert(key, ordered_value(value)?);
     }
-    convert(serde_json::from_str::<Value>(json)?)
+    Ok(map)
 }
 
 /// 按声明顺序保留对象项，供调用方区分重复键；子节点不丢失重复属性。

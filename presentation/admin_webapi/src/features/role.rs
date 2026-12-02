@@ -26,7 +26,7 @@ impl WebApiFeature for RoleFeature {
                         route,
                         app_state.distributed_lock.clone(),
                         QueueLimitOptions::rejecting_with_authorization(1),
-                        concat!(module_path!(), "::create_role"),
+                        "Admin.WebAPI.Controllers.RoleController.CreateRole (Admin.WebAPI)",
                     )
                 },
             ),
@@ -36,7 +36,7 @@ impl WebApiFeature for RoleFeature {
                         route,
                         app_state.distributed_lock.clone(),
                         QueueLimitOptions::rejecting_with_authorization(1),
-                        concat!(module_path!(), "::update_role"),
+                        "Admin.WebAPI.Controllers.RoleController.UpdateRole (Admin.WebAPI)",
                     )
                 },
             ),

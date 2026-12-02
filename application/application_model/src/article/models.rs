@@ -58,6 +58,9 @@ pub struct DeleteCategoryQuery {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct CategoryDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// 栏目 ID
     pub id: String,
 
@@ -102,6 +105,13 @@ pub struct CategorySelectDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.Site.Article.EditCategoryDto")]
 pub struct EditCategoryDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 栏目名称
     #[json(required = "名称不可以空")]
     pub name: String,
@@ -182,6 +192,10 @@ pub struct UpdateArticleQuery {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.Site.Article.ArticleDto")]
 pub struct ArticleDto {
+    /// 读取记录时的行版本
+    #[serde(default)]
+    pub row_version: u32,
+
     /// 文章 ID
     #[serde(
         default = "crate::shared::input::zero_id",
@@ -257,6 +271,13 @@ pub struct ArticleDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.Site.Article.EditArticleDto")]
 pub struct EditArticleDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 所属栏目 ID
     #[json(required = "所属栏目不可以空")]
     pub category_id: String,
@@ -275,6 +296,10 @@ pub struct EditArticleDto {
     /// 正文当前引用的统一文件 ID 列表
     #[serde(default)]
     pub content_file_id_list: Vec<i64>,
+
+    /// 本次编辑明确移除的已保存封面
+    #[serde(default)]
+    pub removed_cover_file_ids: Vec<i64>,
 
     /// 摘要，留空时由正文自动生成
     #[serde(

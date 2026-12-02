@@ -65,6 +65,14 @@ pub fn build_distributed_cache(
                     .await
                     .map_err(|error| format!("Redis 缓存初始化失败: {error}"))?,
             ) as Arc<dyn DistributedCache>),
+            CacheComponent::RedisHash => Ok(Arc::new(
+                distributed_cache_redis::RedisHashCache::new(
+                    &settings.cache.connection,
+                    &settings.cache.prefix,
+                )
+                .await
+                .map_err(|error| format!("Redis 缓存初始化失败: {error}"))?,
+            ) as Arc<dyn DistributedCache>),
         }
     })
 }

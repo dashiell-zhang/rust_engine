@@ -54,10 +54,6 @@ impl<'a> UserService<'a> {
             return Err(AppError::bad_request("手机号不可以空"));
         }
 
-        if dto.password.trim().is_empty() {
-            return Err(AppError::bad_request("密码不可以为空"));
-        }
-
         if dto.role_ids.is_empty() {
             return Err(AppError::bad_request("至少选择一个角色"));
         }
@@ -76,16 +72,28 @@ impl<'a> UserService<'a> {
 
     /// 解析角色标识列表
     fn parse_role_ids(role_ids: &[Option<String>]) -> Result<Vec<i64>, AppError> {
-        role_ids
-            .iter()
-            .map(|item| {
-                item.as_deref()
-                    .ok_or_else(|| AppError::internal("角色 ID 不可以为 null"))?
-                    .trim()
-                    .parse::<i64>()
-                    .map_err(|error| AppError::internal(format!("解析角色 ID 失败: {error}")))
-            })
-            .collect()
+        let mut ids = indexmap::IndexSet::new();
+        for value in role_ids {
+            let id = value
+                .as_deref()
+                .and_then(|s| s.trim().parse().ok())
+                .ok_or_else(|| AppError::bad_request("所选角色无效，请重新选择"))?;
+            ids.insert(id);
+        }
+        Ok(ids.into_iter().collect())
+    }
+
+    async fn ensure_active_roles(db: &impl ConnectionTrait, ids: &[i64]) -> Result<(), AppError> {
+        if role::Entity::find()
+            .filter(role::Column::Id.is_in(ids.iter().copied()))
+            .count(db)
+            .await
+            .map_err(to_app_error)?
+            != ids.len() as u64
+        {
+            return Err(AppError::bad_request("所选角色不存在或已删除，请重新选择"));
+        }
+        Ok(())
     }
 
     /// 获取用户列表
@@ -213,8 +221,19 @@ impl<'a> UserService<'a> {
         dto: SetUserRoleDto,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.context.db).await?;
 
+        if dto.is_check {
+            if user::Entity::find_by_id(dto.user_id)
+                .one(&tx)
+                .await
+                .map_err(to_app_error)?
+                .is_none()
+            {
+                return Err(AppError::bad_request("用户不存在或已删除，无法分配角色"));
+            }
+            Self::ensure_active_roles(&tx, &[dto.role_id]).await?;
+        }
         let existing = user_role::Entity::find()
             .filter(user_role::Column::UserId.eq(dto.user_id))
             .filter(user_role::Column::RoleId.eq(dto.role_id))
@@ -257,7 +276,7 @@ impl<'a> UserService<'a> {
             active
                 .update_versioned(&tx)
                 .await
-                .map_err(|error| AppError::internal(format!("取消用户角色失败: {error}")))?;
+                .map_err(repository_core::versioned::write_error)?;
         }
 
         tx.commit()
@@ -354,7 +373,7 @@ impl<'a> UserService<'a> {
             active
                 .update_versioned(&tx)
                 .await
-                .map_err(|error| AppError::internal(format!("取消用户功能失败: {error}")))?;
+                .map_err(repository_core::versioned::write_error)?;
         }
 
         tx.commit()
@@ -372,8 +391,14 @@ impl<'a> UserService<'a> {
     ) -> Result<String, AppError> {
         Self::validate_edit_user(&dto)?;
 
+        let password = dto
+            .password
+            .as_deref()
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| AppError::bad_request("密码不可以为空"))?;
+
         // 用户基础信息与角色关系在同一事务中提交
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.context.db).await?;
 
         if user::Entity::find()
             .filter(user::Column::UserName.eq(&dto.user_name))
@@ -388,13 +413,16 @@ impl<'a> UserService<'a> {
 
         let role_ids = Self::parse_role_ids(&dto.role_ids)?;
 
+        let phone = dto.phone.trim().to_owned();
+        Self::ensure_active_roles(&tx, &role_ids).await?;
+        ensure_phone_available(&tx, &phone, None).await?;
         let user_id = self
             .context
             .id_generator
             .get_id()
             .await
             .map_err(|error| AppError::internal(format!("生成用户主键失败: {error}")))?;
-        let password_hash = hash_password_pbkdf2_sha256(&dto.password, &user_id.to_string());
+        let password_hash = hash_password_pbkdf2_sha256(password, &user_id.to_string());
         let audit_fields = build_create_full_audit_fields(current_user);
 
         let user_model = user::ActiveModel {
@@ -402,7 +430,7 @@ impl<'a> UserService<'a> {
             id: Set(user_id),
             user_name: Set(dto.user_name.clone()),
             name: Set(dto.name),
-            phone: Set(dto.phone),
+            phone: Set(phone),
             email: Set(dto.email),
             password: Set(password_hash),
             create_time: Set(audit_fields.create_time),
@@ -460,7 +488,7 @@ impl<'a> UserService<'a> {
     ) -> Result<bool, AppError> {
         Self::validate_edit_user(&dto)?;
 
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.context.db).await?;
 
         if user::Entity::find()
             .filter(user::Column::UserName.eq(&dto.user_name))
@@ -487,15 +515,21 @@ impl<'a> UserService<'a> {
             return Err(AppError::bad_request("无效的UserId"));
         };
 
-        let password = if dto.password == "default" {
-            user_model.password.clone()
-        } else {
-            hash_password_pbkdf2_sha256(&dto.password, &target_id.to_string())
+        repository_core::versioned::ensure_row_version(&user_model.row_version, dto.row_version)?;
+        let phone = dto.phone.trim().to_owned();
+        Self::ensure_active_roles(&tx, &new_role_ids).await?;
+        ensure_phone_available(&tx, &phone, Some(target_id)).await?;
+        let password = match dto.password.as_deref() {
+            None | Some("") => user_model.password.clone(),
+            Some(value) if value.trim().is_empty() => {
+                return Err(AppError::bad_request("密码不能只包含空白字符"));
+            }
+            Some(value) => hash_password_pbkdf2_sha256(value, &target_id.to_string()),
         };
         // 源仓储仅保存实际改变的实体；仅调整角色时不刷新用户版本。
         let user_changed = user_model.name != dto.name
             || user_model.user_name != dto.user_name
-            || user_model.phone != dto.phone
+            || user_model.phone != phone
             || user_model.email != dto.email
             || user_model.password != password
             || user_model.update_user_id != Some(current_user.user_id);
@@ -503,14 +537,14 @@ impl<'a> UserService<'a> {
             let mut active = user_model.into_active_model();
             active.name = Set(dto.name);
             active.user_name = Set(dto.user_name);
-            active.phone = Set(dto.phone);
+            active.phone = Set(phone);
             active.email = Set(dto.email);
             active.password = Set(password);
             apply_update_user_audit_field(&mut active.update_user_id, current_user);
             active
                 .update_versioned(&tx)
                 .await
-                .map_err(|error| AppError::internal(format!("更新用户失败: {error}")))?;
+                .map_err(repository_core::versioned::write_error)?;
         }
 
         // 先取旧角色关系 再按差异执行保留 删除 新增
@@ -534,7 +568,7 @@ impl<'a> UserService<'a> {
                 active
                     .update_versioned(&tx)
                     .await
-                    .map_err(|error| AppError::internal(format!("更新用户角色失败: {error}")))?;
+                    .map_err(repository_core::versioned::write_error)?;
             }
         }
 
@@ -577,10 +611,11 @@ impl<'a> UserService<'a> {
         target_id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
+        let tx = crate::write_support::begin_serializable(self.context.db).await?;
         let user_model = user::Entity::find()
             .filter(user::Column::Id.eq(target_id))
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.db)
+            .one(&tx)
             .await
             .map_err(to_app_error)?;
 
@@ -588,7 +623,6 @@ impl<'a> UserService<'a> {
             return Ok(true);
         };
 
-        let tx = begin_transaction(self.context.db).await?;
         let mut active = user_model.into_active_model();
         apply_soft_delete_audit_fields(
             &mut active.delete_time,
@@ -598,8 +632,25 @@ impl<'a> UserService<'a> {
         let _ = active
             .update_versioned(&tx)
             .await
-            .map_err(|error| AppError::internal(format!("删除用户失败: {error}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
+        for assignment in user_role::Entity::find()
+            .filter(user_role::Column::UserId.eq(target_id))
+            .all(&tx)
+            .await
+            .map_err(to_app_error)?
+        {
+            let mut active = assignment.into_active_model();
+            apply_soft_delete_audit_fields(
+                &mut active.delete_time,
+                &mut active.delete_user_id,
+                current_user,
+            );
+            active
+                .update_versioned(&tx)
+                .await
+                .map_err(repository_core::versioned::write_error)?;
+        }
         tx.commit()
             .await
             .map_err(|error| AppError::internal(format!("提交事务失败: {error}")))?;
@@ -708,7 +759,7 @@ impl<'a> UserService<'a> {
             let updated_model = active
                 .update_versioned(&tx)
                 .await
-                .map_err(|error| AppError::internal(format!("更新用户资料失败: {error}")))?;
+                .map_err(repository_core::versioned::write_error)?;
 
             write_data_update_log_with_connection(
                 &tx,
@@ -821,6 +872,7 @@ where
 #[derive(DerivePartialModel)]
 #[sea_orm(entity = "user::Entity")]
 struct UserSummary {
+    row_version: String,
     id: i64,
     name: String,
     user_name: String,
@@ -881,6 +933,7 @@ fn build_user_dto(model: UserSummary, roles: &UserRoles, role_separator: &str) -
 impl UserSummary {
     fn into_dto(self, roles: String, role_ids: Option<Vec<String>>) -> UserDto {
         UserDto {
+            row_version: repository_core::versioned::row_version_number(&self.row_version),
             id: self.id.to_string(),
             name: self.name,
             user_name: self.user_name,
@@ -999,7 +1052,7 @@ mod webapi_impl {
     use application_runtime::context::{CurrentUser, WebApiContext};
     use repository::user;
     use repository_core::versioned::VersionedActiveModel;
-    use sea_orm::{ColumnTrait, IntoActiveModel, QueryFilter, Set};
+    use sea_orm::{IntoActiveModel, Set};
     use std::time::Duration;
 
     /// WebAPI 宿主用户应用服务
@@ -1068,6 +1121,15 @@ mod webapi_impl {
             dto: SetUserRoleDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
+            let _assignment = self
+                .context
+                .distributed_lock
+                .lock(
+                    crate::write_support::ROLE_ASSIGNMENT_LOCK,
+                    Duration::ZERO,
+                    1,
+                )
+                .await?;
             UserService::new(self.context.app)
                 .set_user_role(dto, current_user)
                 .await
@@ -1100,6 +1162,25 @@ mod webapi_impl {
             dto: EditUserDto,
             current_user: &CurrentUser,
         ) -> Result<String, AppError> {
+            let _assignment = self
+                .context
+                .distributed_lock
+                .lock(
+                    crate::write_support::ROLE_ASSIGNMENT_LOCK,
+                    Duration::ZERO,
+                    1,
+                )
+                .await?;
+            let _phone_lock = self
+                .context
+                .distributed_lock
+                .lock(
+                    &crate::write_support::phone_lock_key(dto.phone.trim()),
+                    Duration::ZERO,
+                    1,
+                )
+                .await
+                .map_err(crate::write_support::phone_lock_error)?;
             let _user_name_lock_guard = if dto.user_name.trim().is_empty() {
                 None
             } else {
@@ -1123,6 +1204,25 @@ mod webapi_impl {
             dto: EditUserDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
+            let _assignment = self
+                .context
+                .distributed_lock
+                .lock(
+                    crate::write_support::ROLE_ASSIGNMENT_LOCK,
+                    Duration::ZERO,
+                    1,
+                )
+                .await?;
+            let _phone_lock = self
+                .context
+                .distributed_lock
+                .lock(
+                    &crate::write_support::phone_lock_key(dto.phone.trim()),
+                    Duration::ZERO,
+                    1,
+                )
+                .await
+                .map_err(crate::write_support::phone_lock_error)?;
             let _user_name_lock_guard = if dto.user_name.trim().is_empty() {
                 None
             } else {
@@ -1145,6 +1245,15 @@ mod webapi_impl {
             target_id: i64,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
+            let _assignment = self
+                .context
+                .distributed_lock
+                .lock(
+                    crate::write_support::ROLE_ASSIGNMENT_LOCK,
+                    Duration::ZERO,
+                    1,
+                )
+                .await?;
             UserService::new(self.context.app)
                 .delete_user(target_id, current_user)
                 .await
@@ -1204,7 +1313,11 @@ mod webapi_impl {
                 return Err(AppError::internal("当前宿主未启用缓存，无法校验短信验证码"));
             };
 
-            let cache_key = format!("VerifyPhone_{}", request.new_phone);
+            let phone = request.new_phone.trim().to_owned();
+            if phone.is_empty() {
+                return Err(AppError::bad_request("手机号不可以空"));
+            }
+            let cache_key = format!("VerifyPhone_{phone}");
             let cached_code = cache.get_string(&cache_key).await?;
 
             match cached_code.as_deref() {
@@ -1212,6 +1325,16 @@ mod webapi_impl {
                 _ => return Err(AppError::bad_request("短信验证码错误")),
             }
 
+            let _phone_lock = self
+                .context
+                .distributed_lock
+                .lock(
+                    &crate::write_support::phone_lock_key(&phone),
+                    Duration::ZERO,
+                    1,
+                )
+                .await
+                .map_err(crate::write_support::phone_lock_error)?;
             let user_model = user::Entity::find_by_id(current_user.user_id)
                 .not_deleted(user::Column::DeleteTime)
                 .one(self.context.app.db)
@@ -1222,29 +1345,19 @@ mod webapi_impl {
                 return Err(AppError::bad_request("账户不存在"));
             };
 
-            let phone_exists = user::Entity::find()
-                .filter(user::Column::Id.ne(current_user.user_id))
-                .filter(user::Column::Phone.eq(&request.new_phone))
-                .not_deleted(user::Column::DeleteTime)
-                .one(self.context.app.db)
-                .await
-                .map_err(to_app_error)?
-                .is_some();
-
-            if phone_exists {
-                return Err(AppError::bad_request("手机号已被其他账户绑定"));
-            }
+            super::ensure_phone_available(self.context.app.db, &phone, Some(current_user.user_id))
+                .await?;
 
             // 与源仓储的变更跟踪一致：相同值不更新版本及审计时间。
-            if user_model.phone == request.new_phone {
+            if user_model.phone == phone {
                 return Ok(true);
             }
             let mut active = user_model.into_active_model();
-            active.phone = Set(request.new_phone);
+            active.phone = Set(phone);
             active
                 .update_versioned(self.context.app.db)
                 .await
-                .map_err(to_app_error)?;
+                .map_err(repository_core::versioned::write_error)?;
 
             Ok(true)
         }
@@ -1257,3 +1370,30 @@ mod webapi_impl {
 }
 
 pub use webapi_impl::UserWebApiService;
+
+pub(crate) async fn ensure_phone_available(
+    db: &impl ConnectionTrait,
+    phone: &str,
+    user_id: Option<i64>,
+) -> Result<(), AppError> {
+    let mut query = user::Entity::find().filter(user::Column::Phone.eq(phone));
+    if let Some(id) = user_id {
+        query = query.filter(user::Column::Id.ne(id));
+    }
+    if query.one(db).await.map_err(to_app_error)?.is_some() {
+        return Err(AppError::bad_request("手机号已被其他账户绑定"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::UserService;
+
+    #[test]
+    fn role_ids_keep_first_occurrence_and_reject_invalid_values() {
+        let values = ["7", " 4 ", "07"].map(|s| Some(s.to_owned()));
+        assert_eq!(UserService::parse_role_ids(&values).unwrap(), [7, 4]);
+        assert!(UserService::parse_role_ids(&[None]).is_err());
+    }
+}

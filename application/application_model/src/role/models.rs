@@ -57,6 +57,9 @@ pub struct DeleteRoleQuery {
 #[derive(Serialize, ToSchema)]
 #[serde(rename_all = "camelCase")]
 pub struct RoleDto {
+    /// 读取记录时的行版本
+    pub row_version: u32,
+
     /// 角色 ID
     pub id: String,
 
@@ -80,6 +83,13 @@ pub struct RoleDto {
 #[derive(common::json_helper::input::JsonModel)]
 #[json(type_name = "Application.Model.User.Role.EditRoleDto")]
 pub struct EditRoleDto {
+    /// 打开表单时取得的行版本
+    #[serde(
+        default,
+        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
+    )]
+    pub row_version: Option<u32>,
+
     /// 角色编码
     #[json(required = "角色编码不可以空")]
     pub code: String,

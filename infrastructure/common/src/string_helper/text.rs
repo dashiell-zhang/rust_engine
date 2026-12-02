@@ -1,19 +1,32 @@
 use std::io::{self, Read};
 
-/// 按 UTF-16 单元截断并添加省略号；负长度或孤立代理项不能转换为 String。
+use unicode_segmentation::UnicodeSegmentation;
+
+/// 按 Unicode 文本元素生成预览，避免拆开组合字符和 emoji。
+///
+/// ```
+/// use common::string_helper::substring_text;
+///
+/// assert_eq!(substring_text("👩‍💻开发", 1)?, "👩‍💻...");
+/// assert_eq!(substring_text("e\u{301}", 1)?, "e\u{301}");
+/// # Ok::<(), String>(())
+/// ```
 pub fn substring_text(text: &str, length: i32) -> Result<String, String> {
-    let units = text.encode_utf16().collect::<Vec<_>>();
-    let truncated = substring_text_utf16(&units, length)?;
-    String::from_utf16(&truncated).map_err(|_| "截断结果含有孤立 UTF-16 代理项".to_owned())
+    let count = usize::try_from(length).map_err(|_| "截断长度不能为负数")?;
+    Ok(match text.grapheme_indices(true).nth(count) {
+        Some((index, _)) => format!("{}...", &text[..index]),
+        None => text.to_owned(),
+    })
 }
 
-/// 保留源 String 截断结果，包括恰好分开代理项对的情况。
+/// 返回原始 UTF-16 前缀，保留未配对的代理项。
 pub fn substring_text_utf16(text: &[u16], length: i32) -> Result<Vec<u16>, String> {
-    let length = usize::try_from(length).map_err(|_| "截断长度不能为负数")?;
-    if text.len() <= length {
+    let count = usize::try_from(length).map_err(|_| "截断长度不能为负数")?;
+    let display = String::from_utf16_lossy(text);
+    let Some((end, _)) = display.grapheme_indices(true).nth(count) else {
         return Ok(text.to_vec());
-    }
-    let mut output = text[..length].to_vec();
+    };
+    let mut output = text[..display[..end].encode_utf16().count()].to_vec();
     output.extend([u16::from(b'.'); 3]);
     Ok(output)
 }

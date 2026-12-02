@@ -281,11 +281,11 @@ async fn insert_log_lines(
         let active_model = log::ActiveModel {
             row_version: Default::default(),
             id: Set(item.id),
-            project: Set(item.project),
-            machine_name: Set(item.machine_name),
-            level: Set(item.level),
-            category: Set(item.category),
-            content: Set(item.content),
+            project: Set(pg_text(item.project)),
+            machine_name: Set(pg_text(item.machine_name)),
+            level: Set(pg_text(item.level)),
+            category: Set(pg_text(item.category)),
+            content: Set(pg_text(item.content)),
             create_time: Set(item.create_time.into()),
             delete_time: Set(item.delete_time.map(Into::into)),
         };
@@ -295,6 +295,14 @@ async fn insert_log_lines(
     insert_many_versioned(pending, &transaction).await?;
     transaction.commit().await?;
     Ok(())
+}
+
+fn pg_text(value: String) -> String {
+    if value.contains('\0') {
+        value.replace('\0', r"\0")
+    } else {
+        value
+    }
 }
 
 /// 恢复超过五分钟且没有写入者持有的临时文件，不覆盖同名批次。

@@ -205,6 +205,10 @@ impl<'a> LlmModelService<'a> {
                     return Err(AppError::bad_request("无效的 id"));
                 };
 
+                repository_core::versioned::ensure_row_version(
+                    &model.row_version,
+                    dto.row_version,
+                )?;
                 ensure_name_unique(self.context.app.db, &name, Some(id)).await?;
 
                 if model.is_enable && !dto.is_enable {
@@ -267,7 +271,7 @@ impl<'a> LlmModelService<'a> {
                 active
                     .update_versioned(self.context.app.db)
                     .await
-                    .map_err(|e| AppError::internal(format!("更新 LLM 模型配置失败: {e}")))?;
+                    .map_err(repository_core::versioned::write_error)?;
 
                 Ok(true)
             }
@@ -322,7 +326,7 @@ impl<'a> LlmModelService<'a> {
             active
                 .update_versioned(self.context.app.db)
                 .await
-                .map_err(|e| AppError::internal(format!("删除 LLM 模型配置失败: {e}")))?;
+                .map_err(repository_core::versioned::write_error)?;
 
             Ok(true)
         }
@@ -400,6 +404,7 @@ async fn ensure_name_unique(
 /// 转换实体为 DTO
 fn to_llm_model_dto(model: llm_model::Model) -> LlmModelDto {
     LlmModelDto {
+        row_version: repository_core::versioned::row_version_number(&model.row_version),
         id: model.id.to_string(),
         name: model.name,
         model_id: model.model_id,

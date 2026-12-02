@@ -8,42 +8,15 @@ use axum::{
 
 pub(crate) const JSON_CONTENT_TYPE: &str = "application/json; charset=utf-8";
 
-tokio::task_local! {
-    /// 仅缓存过滤器执行对象处理器时收集内部 JSON，不影响普通响应。
-    pub(crate) static CACHE_SERIALIZATION: bool;
-    /// ETag 与缓存分别声明需要内部快照，嵌套过滤器不能互相关闭。
-    pub(crate) static ETAG_SERIALIZATION: bool;
-}
-
 /// 已序列化的对象结果；只保留值，不将响应头、文件或流当作可缓存对象。
 #[derive(Clone)]
 pub(crate) struct ObjectResponse {
     pub json: Bytes,
-    pub internal_json: Option<Bytes>,
 }
 
 impl ObjectResponse {
     pub fn is_null(&self) -> bool {
         self.json.as_ref() == b"null"
-    }
-
-    pub(crate) fn internal_json<T: serde::Serialize + ?Sized>(value: &T) -> Option<Bytes> {
-        if !CACHE_SERIALIZATION
-            .try_with(|enabled| *enabled)
-            .unwrap_or(false)
-            && !ETAG_SERIALIZATION
-                .try_with(|enabled| *enabled)
-                .unwrap_or(false)
-        {
-            return None;
-        }
-        match common::json_helper::object_to_json(&value) {
-            Ok(json) => Some(json.into()),
-            Err(_) => {
-                tracing::warn!(target: "webapi.object_response", "响应对象的内部序列化失败");
-                None
-            }
-        }
     }
 }
 
@@ -96,5 +69,5 @@ pub(crate) async fn format_object_response(request: Request, next: Next) -> Resp
         }
     }
     let response = crate::response_format::apply(response, &accept);
-    crate::response_charset::apply(response, &accept_charset)
+    crate::etag::apply(crate::response_charset::apply(response, &accept_charset)).await
 }

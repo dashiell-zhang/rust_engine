@@ -11,7 +11,6 @@ connection = "redis://host.docker.internal:6379/0"
 scope = "Example:Production"
 retention_milliseconds = 3600000
 poll_interval_milliseconds = 1000
-retry_interval_milliseconds = 1000
 cleanup_interval_milliseconds = 60000
 batch_size = 100
 ```
@@ -68,20 +67,22 @@ registry.subscribe::<ProductChanged, _, _>(
 )?;
 ```
 
+无参数通知使用 `publisher.notify("TaskSetting.Changed").await?`。监听端使用 `subscribe_notification(name, identity, handler)`，处理器接收取消令牌。带参数的具名事件使用 `publish_named` 和 `subscribe_named`。
+
 监听标识应稳定且唯一。需要每次尝试创建独立处理器时，实现 `EventHandler<E>`，使用 `subscribe_factory`；处理结束后运行时等待其异步 `close`。
 
-## 交付与重试
+## 交付行为
 
 | 情况 | 行为 |
 | --- | --- |
 | 发布成功 | 后端确认保存，不表示所有监听完成 |
 | 正常消费 | 每个进程维护自己的游标，发布方也会收到 |
 | 启动或重启 | 从当前已提交末尾开始，不恢复上个进程的游标 |
-| 监听失败 | 只重试失败监听，阻塞本进程后续事件 |
+| 监听失败 | 记录错误；同一事件的其他监听与后续事件独立执行 |
 | 断线恢复 | 从当前进程游标继续；超过保留期的消息可能已清理 |
 | 后台循环异常退出 | 通知宿主停机 |
 
-监听必须幂等，释放失败也可能导致处理重跑。这不是持久消费者队列，不能依靠重启恢复未处理广播。
+单次监听或释放失败会被记录，游标继续推进。发布方在结果未知时再次发布可能产生重复广播，监听器应可重复处理。需要重启后仍能恢复的工作可写入队列。
 
 业务写入和事件发布不自动原子提交。需要可靠推进时，可在业务事务中入队广播任务，再由任务发布；重复发布仍需监听方处理。
 
@@ -101,6 +102,6 @@ publisher.publish_with_cancellation(&message, &cancellation).await?;
 
 模型字段名不区分大小写，合法重复字段取末值，较早的非法值仍报错。字典键原样保留，数值字段可接收数字字符串，容器深度上限为 64。
 
-事件发布拒绝非有限浮点数，不将它们静默转换成 null。事件名必须非空白；数据库后端字段上限为 1024 字符。
+事件发布拒绝非有限浮点数，不将它们静默转换成 null。发布和订阅都要求事件名非空白且不超过 1024 个 UTF-16 单元。
 
-任务中心内置 `Application.Model.Events.TaskSettingChangedEvent`，保存任务配置后发布，负载为 `{}`。各 Release [任务实例](task-service.md)收到后从数据库读取最新配置。
+保存任务配置后，管理端发布无参数通知 `TaskSetting.Changed`。Redis Streams 记录包含事件 ID 和名称，数据库事件的 payload 为 NULL。各 Release [任务实例](task-service.md)收到后从数据库读取最新配置。

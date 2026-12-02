@@ -312,7 +312,6 @@ pub async fn delete_llm_app(
 )]
 pub async fn test_llm_app(
     State(app_state): State<Arc<AppState>>,
-    user_ctx: UserContext,
     cancellation: webapi_core::request_cancellation::RequestCancellation,
     Json(request): Json<TestLlmAppRequest>,
 ) -> Result<Response, AppError> {
@@ -320,7 +319,7 @@ pub async fn test_llm_app(
     let service = adapter.llm_app()?;
 
     match service
-        .test_llm_app_with_cancellation(user_ctx.current_user().user_id, request, cancellation.0)
+        .test_llm_app_with_cancellation(request, cancellation.0)
         .await
     {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),

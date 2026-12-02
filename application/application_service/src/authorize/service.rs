@@ -206,12 +206,21 @@ impl<'a> AuthorizeService<'a> {
     ) -> Result<String, AppError> {
         Self::validate_get_token_by_sms_request(&request)?;
 
-        // 验证码在有效期内保留，按原始输入匹配手机号和验证码
-        self.verify_phone_code(&request.phone, &request.verify_code)
-            .await?;
+        let phone = request.phone.trim().to_owned();
+        self.verify_phone_code(&phone, &request.verify_code).await?;
 
+        let phone_lock = self
+            .context
+            .authorize_lock
+            .lock(
+                &crate::write_support::phone_lock_key(&phone),
+                std::time::Duration::ZERO,
+                1,
+            )
+            .await
+            .map_err(crate::write_support::phone_lock_error)?;
         let existing_user = user::Entity::find()
-            .filter(user::Column::Phone.eq(&request.phone))
+            .filter(user::Column::Phone.eq(&phone))
             .not_deleted(user::Column::DeleteTime)
             .one(self.context.app.db)
             .await
@@ -243,7 +252,7 @@ impl<'a> AuthorizeService<'a> {
                 id: Set(user_id),
                 user_name: Set(user_name),
                 name: Set(display_name),
-                phone: Set(request.phone),
+                phone: Set(phone),
                 email: Set(None),
                 password: Set(password),
                 create_time: Set(audit_fields.create_time),
@@ -260,6 +269,7 @@ impl<'a> AuthorizeService<'a> {
             user_id
         };
 
+        phone_lock.release().await;
         self.get_token_by_user_id(user_id, None).await
     }
 
@@ -541,23 +551,33 @@ impl<'a> AuthorizeService<'a> {
             .context
             .cache
             .ok_or_else(|| AppError::internal("当前宿主未启用短信验证码缓存"))?;
-        let code_key = build_phone_verify_code_key(&request.phone);
-        // 源 IsContainKeyAsync 将缓存读取失败视为不存在。
-        if matches!(cache.get_string(&code_key).await, Ok(Some(_))) {
+        let phone = request.phone.trim().to_owned();
+        let code_key = build_phone_verify_code_key(&phone);
+        let validity = std::time::Duration::from_secs(300);
+        let guard = self
+            .context
+            .authorize_lock
+            .lock(&code_key, validity, 1)
+            .await
+            .map_err(crate::write_support::phone_lock_error)?;
+        if cache.get_string(&code_key).await?.is_some() {
             return Err(AppError::bad_request("请勿频繁获取验证码！"));
         }
-        let code = rand::random_range(100000..999999u32).to_string();
+        let code = rand::random_range(100000..1_000_000u32).to_string();
         let mut template_params = IndexMap::new();
         template_params.insert("code".to_string(), Some(code.clone()));
         let payload = SendSmsDto {
-            phone: Some(request.phone),
+            phone: Some(phone),
             sign_name: Some(String::new()),
             template_code: Some(String::new()),
             template_params: Some(template_params),
         }
         .to_queue_json()
         .map_err(|error| AppError::internal(format!("短信任务参数序列化失败: {error}")))?;
-        let task = create_queue_task_single(
+        cache
+            .set_string_with_options(&code_key, &code, CacheEntryOptions::relative(validity))
+            .await?;
+        let queued = create_queue_task_single(
             self.context.app,
             CreateQueueTaskDto {
                 name: "MessageTask.SendSMS".to_string(),
@@ -567,16 +587,26 @@ impl<'a> AuthorizeService<'a> {
                 callback_parameter: None,
                 parent_task_id: None,
             },
-        );
-        let cache_write = cache.set_string_with_options(
-            &code_key,
-            &code,
-            CacheEntryOptions::relative(std::time::Duration::from_secs(300)),
-        );
-        // 与 Task.WhenAll 一致，等待入队和缓存都结束；源缓存扩展返回的失败标记不影响入队结果。
-        let (task_result, _cache_result) = tokio::join!(task, cache_write);
-        task_result?;
-
+        )
+        .await;
+        if let Err(error) = queued {
+            if !self
+                .context
+                .authorize_lock
+                .renew(&guard, validity)
+                .await
+                .map_err(crate::write_support::phone_lock_error)?
+            {
+                return Err(AppError::internal(format!(
+                    "{error}；无法确认短信发送锁仍归当前请求持有"
+                )));
+            }
+            cache.remove(&code_key).await.map_err(|cleanup| {
+                AppError::internal(format!("{error}；撤销验证码失败: {cleanup}"))
+            })?;
+            return Err(error);
+        }
+        guard.release().await;
         Ok(true)
     }
 

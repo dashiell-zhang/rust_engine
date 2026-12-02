@@ -1,3 +1,16 @@
+//! 进程内缓存后端，适合单实例服务和开发环境。在宿主创建实例并传给业务用例。
+//!
+//! ```
+//! use distributed_cache::{CacheEntryOptions, CacheError, DistributedCache};
+//! use distributed_cache_memory::InMemoryCache;
+//!
+//! async fn store_locale(cache: &InMemoryCache) -> Result<(), CacheError> {
+//!     cache.set_bytes("locale", b"zh-CN".to_vec(), CacheEntryOptions::default()).await?;
+//!     assert_eq!(cache.get_bytes("locale").await?, Some(b"zh-CN".to_vec()));
+//!     Ok(())
+//! }
+//! ```
+
 use async_trait::async_trait;
 use dashmap::DashMap;
 use distributed_cache::options::{CacheMetadata, validate_key};

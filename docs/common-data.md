@@ -63,7 +63,7 @@ pub struct ExportWithAddress {
 
 ## Excel 导入
 
-`excel_to_data_table(path, has_header)` 读取 xls/xlsx 的第一张工作表。有表头时跳过空标题，无表头时使用 column1 等列名。
+`excel_to_data_table(path, has_header)` 读取 xls/xlsx 的第一张工作表。有表头时跳过空标题，无表头时按工作表的有效列宽生成 column1 等列名，即使开头几行为空也保留后面用到的列。
 
 导入模型实现 Default 和 DataModel：
 
@@ -86,7 +86,7 @@ let model: ImportRow = map_to_model_display_name(&row)?;
 
 `map_to_model` / `data_table_to_list` 只匹配属性名，带 `_display_name` 的方法还匹配显示名称，匹配区分大小写。
 
-未知列、缺失列和只读字段保留默认值。非空字符串裁剪首尾空白；空白可清除 Option，非可空 String 无法接收 null。转换失败中止导入并标明列名。
+未知列、缺失列和只读字段保留默认值。非空字符串裁剪首尾空白；空白可清除 Option，非可空 String 无法接收 null。转换失败中止导入，错误指出工作表行号与列名。
 
 内置转换支持常用数值、decimal、bool、UUID、日期和对应可空类型。数值单元格转整数采用中点取偶舍入并检查溢出；文本整数须为整数字符串。bool 接受数值零/非零或 true/false 文本，不把文本 "1" 当作 true。
 

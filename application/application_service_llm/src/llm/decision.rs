@@ -44,6 +44,9 @@ pub(super) fn prepare(
     } else {
         template.into()
     };
+    let mut texts = Vec::new();
+    collect_texts(&root, &mut texts);
+    super::app_service::validate_template_names(texts)?;
     visit_text(&mut root, parameters)?;
     let Value::Object(fields) = root else {
         unreachable!()
@@ -77,4 +80,21 @@ fn visit_text(value: &mut Value, params: Option<&LlmParameters>) -> Result<(), A
         _ => (),
     }
     Ok(())
+}
+
+fn collect_texts<'a>(value: &'a Value, texts: &mut Vec<&'a str>) {
+    match value {
+        Value::Object(fields) => {
+            for child in fields.values() {
+                collect_texts(child, texts);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_texts(item, texts);
+            }
+        }
+        Value::String(text) => texts.push(text),
+        _ => {}
+    }
 }

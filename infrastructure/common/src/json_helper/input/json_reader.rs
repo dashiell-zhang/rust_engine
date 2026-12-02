@@ -58,8 +58,11 @@ pub fn read_json_model<T: JsonModel>(bytes: &[u8]) -> Result<Option<T>, JsonRead
     let mut value = parsed.map_err(|error| {
         let path = state.path();
         if let Some(container) = state.depth_error {
-            let (line, column) =
-                depth_position(bytes).unwrap_or((error.line().saturating_sub(1), error.column()));
+            let (line, column) = shape_position(
+                bytes,
+                &error,
+                Some(if container == "object" { b'{' } else { b'[' }),
+            );
             return JsonReadError::Depth {
                 maximum: super::super::MAX_DEPTH,
                 container,
@@ -188,6 +191,52 @@ fn ends_in_unterminated_string(bytes: &[u8]) -> bool {
     !matches!(token, Token::Outside)
 }
 
+// IgnoredAny 可直接跳过整个子树；这里逐容器遍历，以保留读取器自身的递归上限。
+#[derive(Clone, Copy)]
+struct DiscardField;
+
+impl<'de> DeserializeSeed<'de> for DiscardField {
+    type Value = ();
+    fn deserialize<D: serde::Deserializer<'de>>(self, de: D) -> Result<(), D::Error> {
+        de.deserialize_any(self)
+    }
+}
+
+impl<'de> Visitor<'de> for DiscardField {
+    type Value = ();
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("JSON value")
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_str<E: de::Error>(self, _: &str) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        while map.next_key::<de::IgnoredAny>()?.is_some() {
+            map.next_value_seed(self)?;
+        }
+        Ok(())
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        while seq.next_element_seed(self)?.is_some() {}
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct State {
     segments: Vec<String>,
@@ -215,43 +264,6 @@ impl<'de> DeserializeSeed<'de> for TrackedKeySeed<'_> {
         }
         .deserialize(deserializer)
     }
-}
-
-/// 仅在 token 读取已确认超深后定位起始括号；不提前扫描并覆盖更早的绑定错误。
-/// MapAccess 可能已消费第一个键，不能用其当前位置当作对象起点。
-fn depth_position(bytes: &[u8]) -> Option<(usize, usize)> {
-    let (mut line, mut column, mut depth) = (0, 0, 0usize);
-    let (mut in_string, mut escaped) = (false, false);
-    for &byte in bytes {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if byte == b'\\' {
-                escaped = true;
-            } else if byte == b'"' {
-                in_string = false;
-            }
-        } else {
-            match byte {
-                b'"' => in_string = true,
-                b'{' | b'[' => {
-                    if depth >= super::super::MAX_DEPTH {
-                        return Some((line, column));
-                    }
-                    depth += 1;
-                }
-                b'}' | b']' => depth = depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-        if byte == b'\n' {
-            line += 1;
-            column = 0;
-        } else {
-            column += 1;
-        }
-    }
-    None
 }
 
 fn shape_position(bytes: &[u8], error: &serde_json::Error, opening: Option<u8>) -> (usize, usize) {
@@ -521,9 +533,8 @@ impl<'de> Visitor<'de> for Seed<'_> {
             let Key::Property(key) = key else {
                 return Err(de::Error::custom("JSON 属性协议无效"));
             };
-            let shape = match self.shape {
-                Shape::Dictionary(field) => Shape::element(field),
-                _ => fields
+            let field_shape = match self.shape {
+                Shape::Object(_) => fields
                     .iter()
                     .find(|field| {
                         field
@@ -531,19 +542,26 @@ impl<'de> Visitor<'de> for Seed<'_> {
                             .iter()
                             .any(|name| crate::string_helper::eq_ordinal_ignore_case(name, &key))
                     })
-                    .map_or(Shape::Any, Shape::field),
+                    .map(Shape::field),
+                Shape::Dictionary(field) => Some(Shape::element(field)),
+                _ => Some(Shape::Any),
             };
             if track_children {
                 self.state.segments.push(property_segment(&key));
             }
-            let value = map.next_value_seed(Seed {
-                shape,
-                state: self.state,
-            })?;
+            if let Some(shape) = field_shape {
+                let value = map.next_value_seed(Seed {
+                    shape,
+                    state: self.state,
+                })?;
+                entries.push((key, value));
+            } else {
+                // 未绑定的属性不进入业务模型；仍使用当前 Serde 读取器的原生递归保护校验完整子树。
+                map.next_value_seed(DiscardField)?;
+            }
             if track_children {
                 self.state.segments.pop();
             }
-            entries.push((key, value));
             self.state.awaiting_entry = true;
             pending = map.next_key_seed(TrackedKeySeed {
                 read_property: true,

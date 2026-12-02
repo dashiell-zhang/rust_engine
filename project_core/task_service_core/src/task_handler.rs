@@ -17,7 +17,7 @@ impl QueueTaskResult {
     pub fn value<T: Serialize + Send + 'static>(value: T) -> Self {
         Self {
             serialize: Some(Box::new(move || {
-                let json = common::json_helper::object_to_json(&value)
+                let json = common::json_helper::object_clone_json(&value)
                     .map_err(|error| format!("任务返回值序列化失败: {error}"))?;
                 Ok((json != "null").then_some(json))
             })),

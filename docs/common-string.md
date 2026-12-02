@@ -47,7 +47,7 @@ let summary = common::string_helper::substring_text("abcdef", 3)?;
 let hidden = common::string_helper::partially_hidden("123456789")?;
 ```
 
-截断结果为 `abc...`。长度按 UTF-16 单元计算；隐藏方法遮盖中间一组字符。拆开 Unicode 代理对时 String 入口返回错误，需要保留原始 UTF-16 单元时使用对应的 `*_utf16` 入口。
+截断结果为 `abc...`。`substring_text` 按用户可见字符截取，组合音标和由连接符组成的家庭 emoji 各计为一个字符；只有实际截短时才追加省略号。`partially_hidden` 按 UTF-16 单元遮盖中间一段，切开代理对时 String 入口返回错误。处理原始 UTF-16 数据可以使用对应的 `*_utf16` 入口。
 
 ## 压缩与短 ID
 

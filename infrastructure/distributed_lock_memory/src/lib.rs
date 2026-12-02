@@ -3,7 +3,7 @@ use dashmap::DashMap;
 use distributed_lock::{DistributedLock, LockError, LockGuard};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, oneshot};
+use tokio::sync::oneshot;
 
 /// 等待锁时的最大轮询间隔
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -22,8 +22,7 @@ struct LockGroupLifecycle {
 
 /// 锁分组，管理同一 key 下的所有信号量槽位
 struct LockGroup {
-    /// 各槽位的信号量表
-    slots: DashMap<u32, Arc<Semaphore>>,
+    holders: Mutex<u32>,
 
     /// 分组生命周期状态
     lifecycle: Mutex<LockGroupLifecycle>,
@@ -33,20 +32,20 @@ impl LockGroup {
     /// 创建新的锁分组
     fn new() -> Arc<Self> {
         Arc::new(Self {
-            slots: DashMap::new(),
+            holders: Mutex::new(0),
             lifecycle: Mutex::new(LockGroupLifecycle {
                 reference_count: 0,
                 removed: false,
             }),
         })
     }
+}
 
-    /// 获取指定序号的信号量槽位
-    fn get_or_create_slot(&self, index: u32) -> Arc<Semaphore> {
-        self.slots
-            .entry(index)
-            .or_insert_with(|| Arc::new(Semaphore::new(1)))
-            .clone()
+struct GroupPermit(Arc<LockGroup>);
+
+impl Drop for GroupPermit {
+    fn drop(&mut self) {
+        *lock_unpoisoned(&self.0.holders) -= 1;
     }
 }
 
@@ -84,10 +83,11 @@ impl Drop for LockGroupReference {
 /// 内存锁句柄状态
 struct InMemoryHandleState {
     /// 当前占用的信号量许可
-    permit: Option<OwnedSemaphorePermit>,
+    permit: Option<GroupPermit>,
 
     /// 当前到期任务代次
     generation: u64,
+    lease: Option<(Instant, Duration)>,
 
     /// 当前到期任务取消发送端
     expiry_cancel: Option<oneshot::Sender<()>>,
@@ -117,7 +117,7 @@ impl InMemoryHandle {
         key: String,
         group: Arc<LockGroup>,
         groups: Arc<DashMap<String, Arc<LockGroup>>>,
-        permit: OwnedSemaphorePermit,
+        permit: GroupPermit,
     ) -> Arc<Self> {
         Arc::new(Self {
             key,
@@ -126,6 +126,7 @@ impl InMemoryHandle {
             state: Mutex::new(InMemoryHandleState {
                 permit: Some(permit),
                 generation: 0,
+                lease: None,
                 expiry_cancel: None,
                 released: false,
             }),
@@ -141,6 +142,16 @@ impl InMemoryHandle {
                 return false;
             }
 
+            if state
+                .lease
+                .is_some_and(|(start, duration)| start.elapsed() >= duration)
+            {
+                let generation = state.generation;
+                drop(state);
+                self.expire(generation);
+                return false;
+            }
+            state.lease = Some((Instant::now(), expiry));
             state.generation = state.generation.wrapping_add(1);
             let generation = state.generation;
             let previous_cancel = state.expiry_cancel.replace(cancel_tx);
@@ -260,15 +271,13 @@ impl InMemoryLock {
     }
 
     /// 尝试从指定分组获取一个信号量槽位
-    fn try_acquire_slot(group: &Arc<LockGroup>, semaphore: u32) -> Option<OwnedSemaphorePermit> {
-        for index in 0..semaphore {
-            let slot = group.get_or_create_slot(index);
-            if let Ok(permit) = slot.try_acquire_owned() {
-                return Some(permit);
-            }
+    fn try_acquire_permit(group: &Arc<LockGroup>, semaphore: u32) -> Option<GroupPermit> {
+        let mut holders = lock_unpoisoned(&group.holders);
+        if *holders >= semaphore {
+            return None;
         }
-
-        None
+        *holders += 1;
+        Some(GroupPermit(Arc::clone(group)))
     }
 
     /// 构建锁句柄并转交锁分组引用
@@ -276,7 +285,7 @@ impl InMemoryLock {
         &self,
         key: String,
         mut group_reference: LockGroupReference,
-        permit: OwnedSemaphorePermit,
+        permit: GroupPermit,
         expiry: Duration,
     ) -> LockGuard {
         let handle = InMemoryHandle::new(
@@ -326,7 +335,7 @@ impl DistributedLock for InMemoryLock {
         let group_reference = self.acquire_group(key);
 
         loop {
-            if let Some(permit) = Self::try_acquire_slot(&group_reference.group, semaphore) {
+            if let Some(permit) = Self::try_acquire_permit(&group_reference.group, semaphore) {
                 return Ok(self.build_guard(key.to_string(), group_reference, permit, expiry));
             }
 
@@ -352,7 +361,7 @@ impl DistributedLock for InMemoryLock {
         let expiry = normalize_expiry(expiry);
         let group_reference = self.acquire_group(key);
 
-        let Some(permit) = Self::try_acquire_slot(&group_reference.group, semaphore) else {
+        let Some(permit) = Self::try_acquire_permit(&group_reference.group, semaphore) else {
             return Ok(None);
         };
 

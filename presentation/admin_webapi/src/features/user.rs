@@ -30,7 +30,7 @@ impl WebApiFeature for UserFeature {
                         route,
                         app_state.distributed_lock.clone(),
                         QueueLimitOptions::new(1),
-                        concat!(module_path!(), "::set_user_role"),
+                        "Admin.WebAPI.Controllers.UserController.SetUserRole (Admin.WebAPI)",
                     )
                 },
             ),
@@ -41,7 +41,7 @@ impl WebApiFeature for UserFeature {
                         route,
                         app_state.distributed_lock.clone(),
                         QueueLimitOptions::new(1),
-                        concat!(module_path!(), "::set_user_function"),
+                        "Admin.WebAPI.Controllers.UserController.SetUserFunction (Admin.WebAPI)",
                     )
                 },
             ),

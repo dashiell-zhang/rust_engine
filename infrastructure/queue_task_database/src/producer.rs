@@ -22,6 +22,13 @@ impl NewQueueTask {
         if self.name.trim().is_empty() {
             return Err(DbErr::Custom("队列任务名称不可以为空".to_string()));
         }
+        if self
+            .callback_name
+            .as_deref()
+            .is_some_and(|name| name.trim().is_empty())
+        {
+            return Err(DbErr::Custom("回调名称不能为空".into()));
+        }
         if self.callback_parameter.is_some()
             && self
                 .callback_name

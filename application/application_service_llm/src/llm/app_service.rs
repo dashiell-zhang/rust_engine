@@ -5,7 +5,6 @@ use repository_core::versioned::VersionedActiveModel;
 use std::sync::OnceLock;
 
 use chrono::Utc;
-use common::json_helper::{JsonObjectStringError, validate_optional_json_object_string};
 use regex::Regex;
 use repository::extensions::SoftDeleteQueryExt;
 use repository::{llm_app, llm_model};
@@ -138,7 +137,7 @@ impl<'a> LlmAppService<'a> {
         current_user: &CurrentUser,
     ) -> Result<String, AppError> {
         validate_edit_llm_app(&dto)?;
-        validate_extra_body_json(dto.extra_body_json.as_deref())?;
+        read_extra_body(dto.extra_body_json.as_deref())?;
 
         let code = dto.code.trim().to_string();
         let code_lock = self
@@ -189,6 +188,12 @@ impl<'a> LlmAppService<'a> {
                     )?
                     .1
                 } else {
+                    validate_template_names(
+                        dto.system_prompt_template
+                            .as_deref()
+                            .into_iter()
+                            .chain(Some(template)),
+                    )?;
                     template.to_owned()
                 };
 
@@ -256,7 +261,8 @@ impl<'a> LlmAppService<'a> {
             return Err(AppError::bad_request("无效的 id"));
         };
 
-        validate_extra_body_json(dto.extra_body_json.as_deref())?;
+        repository_core::versioned::ensure_row_version(&model.row_version, dto.row_version)?;
+        read_extra_body(dto.extra_body_json.as_deref())?;
 
         let code = dto.code.trim().to_string();
         let code_lock = self
@@ -308,6 +314,12 @@ impl<'a> LlmAppService<'a> {
                     )?
                     .1
                 } else {
+                    validate_template_names(
+                        dto.system_prompt_template
+                            .as_deref()
+                            .into_iter()
+                            .chain(Some(template)),
+                    )?;
                     template.to_owned()
                 };
 
@@ -337,7 +349,7 @@ impl<'a> LlmAppService<'a> {
                 active
                     .update_versioned(self.context.app.db)
                     .await
-                    .map_err(|e| AppError::internal(format!("更新 LLM 应用配置失败: {e}")))?;
+                    .map_err(repository_core::versioned::write_error)?;
 
                 Ok(true)
             }
@@ -374,7 +386,7 @@ impl<'a> LlmAppService<'a> {
         active
             .update_versioned(self.context.app.db)
             .await
-            .map_err(|e| AppError::internal(format!("删除 LLM 应用配置失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
         Ok(true)
     }
@@ -384,7 +396,6 @@ impl<'a> LlmAppService<'a> {
     /// 通过应用层客户端工厂执行一次模板渲染后的测试调用
     pub async fn test_llm_app(
         &self,
-        actor_user_id: i64,
         request: TestLlmAppRequest,
     ) -> Result<TestLlmAppResult, AppError> {
         let model_config = self
@@ -400,6 +411,7 @@ impl<'a> LlmAppService<'a> {
             request.parameters.unwrap_or_default(),
             LlmParameterComparison::OrdinalIgnoreCase,
         )?;
+        let extra_body = read_extra_body(request.extra_body.as_deref().map(|raw| raw.get()))?;
         if model_config.protocol_type == llm::LlmProtocolType::SystemOne as i32 {
             let (decision, _) = super::decision::prepare(
                 &request.prompt_template,
@@ -463,8 +475,8 @@ impl<'a> LlmAppService<'a> {
         let chat_request = AppLlmChatRequest {
             model: model_config.model_id,
             messages,
-            user: Some(actor_user_id.to_string()),
-            extra_body: request.extra_body,
+            user: None,
+            extra_body,
         };
 
         let response = client.chat(chat_request).await?;
@@ -499,20 +511,43 @@ fn validate_edit_llm_app(dto: &EditLlmAppDto) -> Result<(), AppError> {
 }
 
 /// 校验额外请求参数 JSON
-fn validate_extra_body_json(extra_body_json: Option<&str>) -> Result<(), AppError> {
-    validate_optional_json_object_string(extra_body_json).map_err(map_extra_body_json_string_error)
+pub(super) fn read_extra_body(
+    json: Option<&str>,
+) -> Result<Option<application_model::llm::invocation::LlmExtraBody>, AppError> {
+    let Some(json) = json.filter(|value| !value.trim().is_empty()) else {
+        return Ok(None);
+    };
+    use common::json_helper::input::{OrderedJson, OrderedJsonError, parse_ordered_object};
+    let root = parse_ordered_object(json).map_err(|error| match error {
+        OrderedJsonError::Syntax(_) => AppError::bad_request("ExtraBodyJson 不是合法的 JSON"),
+        OrderedJsonError::Duplicate(name) => AppError::bad_request(format!(
+            "ExtraBodyJson 中的字段“{name}”重复，请只保留一个值"
+        )),
+    })?;
+    let Some(entries) = root else {
+        return Err(AppError::bad_request("ExtraBodyJson 必须是 JSON 对象"));
+    };
+    let mut fields = application_model::llm::invocation::LlmExtraBody::new();
+    for (key, value) in entries {
+        if !key.trim().is_empty() && !matches!(value, OrderedJson::Null) {
+            fields.insert(
+                key,
+                serde_json::value::to_raw_value(&value)
+                    .map_err(|error| AppError::internal(error.to_string()))?,
+            );
+        }
+    }
+    Ok((!fields.is_empty()).then_some(fields))
 }
 
-/// 映射 ExtraBodyJson 字符串错误
-fn map_extra_body_json_string_error(error: JsonObjectStringError) -> AppError {
-    match error {
-        JsonObjectStringError::InvalidJson => {
-            AppError::bad_request("ExtraBodyJson 不是合法的 JSON")
-        }
-        JsonObjectStringError::NotObject => AppError::bad_request(
-            "ExtraBodyJson 必须是 JSON 对象（例如 {\"enable_thinking\":true}）",
-        ),
-    }
+pub(super) fn validate_template_names<'a>(
+    templates: impl IntoIterator<Item = &'a str>,
+) -> Result<(), AppError> {
+    let names = templates
+        .into_iter()
+        .flat_map(|text| placeholder_regex().captures_iter(text))
+        .filter_map(|capture| capture.name("key").map(|key| key.as_str()));
+    application_model::llm::parameters::validate_names(names)
 }
 
 /// 校验模板必填参数
@@ -521,6 +556,7 @@ pub(crate) fn validate_required_parameters(
     prompt_template: Option<&str>,
     parameters: &LlmParameters,
 ) -> Result<(), AppError> {
+    validate_template_names(system_prompt_template.into_iter().chain(prompt_template))?;
     let mut required_keys: Vec<String> = Vec::new();
     for key in extract_required_keys(system_prompt_template)
         .into_iter()
@@ -633,6 +669,7 @@ fn to_llm_app_dto(
     model_details: &std::collections::HashMap<i64, (String, String, i32)>,
 ) -> LlmAppDto {
     LlmAppDto {
+        row_version: repository_core::versioned::row_version_number(&model.row_version),
         id: model.id.to_string(),
         code: model.code,
         name: model.name,
@@ -712,4 +749,25 @@ async fn validate_llm_model_state(
 /// 将数据库错误转换为应用层错误
 fn to_app_error(error: sea_orm::DbErr) -> AppError {
     AppError::internal(error.to_string())
+}
+
+#[cfg(test)]
+mod extra_body_tests {
+    use super::read_extra_body;
+
+    #[test]
+    fn validates_root_before_duplicate_fields() {
+        assert_eq!(
+            read_extra_body(Some(r#"[{"a":1,"a":2}]"#))
+                .unwrap_err()
+                .to_string(),
+            "ExtraBodyJson 必须是 JSON 对象"
+        );
+        assert!(
+            read_extra_body(Some(r#"{"nested":[{"a":1,"a":2}]}"#))
+                .unwrap_err()
+                .to_string()
+                .contains("重复")
+        );
+    }
 }

@@ -36,15 +36,19 @@ pub(crate) async fn response_compression(request: Request, next: Next) -> Respon
         return response;
     }
 
+    let not_modified = response.status() == StatusCode::NOT_MODIFIED;
     let headers = response.headers_mut();
     if !headers.get_all(header::VARY).iter().any(|value| {
         value.to_str().is_ok_and(|value| {
-            value
-                .split(',')
-                .any(|part| part.trim().eq_ignore_ascii_case("Accept-Encoding"))
+            value.split(',').any(|part| {
+                part.trim() == "*" || part.trim().eq_ignore_ascii_case("Accept-Encoding")
+            })
         })
     }) {
         headers.append(header::VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    if not_modified {
+        return response;
     }
     let Some(encoding) = select_encoding(&accept) else {
         return response;

@@ -49,7 +49,7 @@ pub struct TaskServiceRunner {
     store: Arc<dyn QueueTaskStore>,
     registry: TaskRegistry,
     distributed_lock: Arc<dyn DistributedLock>,
-    schedule_trigger_states: Mutex<HashMap<String, DateTime<Utc>>>,
+    schedule_trigger_states: Mutex<HashMap<String, ScheduleCursor>>,
     options: TaskServiceRunnerOptions,
     worker_id: String,
 }
@@ -406,6 +406,24 @@ impl TaskServiceRunner {
         is_running: bool,
     ) -> Option<DateTime<Utc>> {
         let expression = task.cron.as_deref().unwrap_or_default().trim();
+        let now = Utc::now();
+        let mut states = self
+            .schedule_trigger_states
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let cursor = states
+            .entry(task.name.clone())
+            .or_insert_with(|| ScheduleCursor {
+                last: now,
+                exhausted: None,
+            });
+        if let Some(exhausted) = &cursor.exhausted {
+            if exhausted == expression {
+                return None;
+            }
+            cursor.last = now;
+            cursor.exhausted = None;
+        }
         let schedule = match CronExpression::from_str(expression) {
             Ok(schedule) => schedule,
             Err(error) => {
@@ -414,16 +432,13 @@ impl TaskServiceRunner {
                 return None;
             }
         };
-        let now = Utc::now();
-        let mut states = self
-            .schedule_trigger_states
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let last = states
-            .entry(task.name.clone())
-            .or_insert(now + chrono::Duration::seconds(5));
+        let last = &mut cursor.last;
         let next = match schedule.next_after(*last) {
             Ok(Some(next)) => next,
+            Ok(None) => {
+                cursor.exhausted = Some(expression.to_owned());
+                return None;
+            }
             result => {
                 self.configuration.disable_schedule(&task.name);
                 tracing::error!(target: "task_service.schedule.trigger", task_id = task.id, result = ?result, "定时任务无法计算后续触发时间，暂停至下一次配置刷新");
@@ -435,11 +450,11 @@ impl TaskServiceRunner {
             *last = now;
             return None;
         }
-        if late < chrono::Duration::zero() || is_running {
+        if late < chrono::Duration::zero() {
             return None;
         }
         *last = next;
-        Some(next)
+        (!is_running).then_some(next)
     }
 }
 
@@ -457,4 +472,9 @@ fn finish_execution(
         }
         None => {}
     }
+}
+
+struct ScheduleCursor {
+    last: DateTime<Utc>,
+    exhausted: Option<String>,
 }

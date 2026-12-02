@@ -78,7 +78,13 @@ let task_id = producer.create_single(task).await?;
 
 参数类型为 `SendSmsDto`，字段为 `SignName`、`Phone`、`TemplateCode`、`TemplateParams`，区分大小写。配置选择和号码要求见[组件配置](component-configuration.md#短信与邮件)。
 
-内置提供商将发送错误转换为 false，应用服务不将该值转换成队列失败。因此队列成功不代表短信送达，也不会因提供商返回 false 自动重试。
+例如通知任务可以按下列结构传递一个模板参数。实际的签名和模板编号需要在所选短信平台开通。
+
+```json
+{"SignName":"已开通的签名","Phone":"接收号码","TemplateCode":"已开通的模板编号","TemplateParams":{"code":"模板参数值"}}
+```
+
+阿里云返回 `OK`、腾讯云返回恰好一个号码且状态为 `Ok` 时，任务记为成功。该状态表示平台已受理，最终送达由运营商决定。拒绝、响应无效和网络异常由队列统一按失败策略重试。超时可能发生在平台受理之后，重试有重复发送的可能。
 
 ## 邮件任务
 

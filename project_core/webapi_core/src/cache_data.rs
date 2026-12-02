@@ -26,6 +26,7 @@ pub struct CacheDataState {
     distributed_lock: Arc<dyn DistributedLock>,
     options: CacheDataOptions,
     action: String,
+    controller_action: Option<(&'static str, &'static str)>,
 }
 
 impl CacheDataState {
@@ -40,6 +41,7 @@ impl CacheDataState {
             distributed_lock,
             options,
             action: action.into(),
+            controller_action: None,
         }
     }
 }
@@ -81,30 +83,58 @@ pub fn cache_method_router_with_options(
     options: CacheDataOptions,
     action: impl Into<String>,
 ) -> MethodRouter<Arc<AppState>> {
-    route.map_action(|route| {
-        route.route_layer(from_fn_with_state(
-            CacheDataState::new(
-                app_state.cache.clone(),
-                app_state.distributed_lock.clone(),
-                options,
-                action,
-            ),
-            cache_data_middleware,
-        ))
-    })
+    let state = CacheDataState::new(
+        app_state.cache.clone(),
+        app_state.distributed_lock.clone(),
+        options,
+        action,
+    );
+    cached_route(route, state)
+}
+
+/// 为和 MVC 共享缓存的控制器端点登记显示名称与路由值。
+pub fn cache_controller_method_router(
+    route: MethodRouter<Arc<AppState>>,
+    app_state: Arc<AppState>,
+    options: CacheDataOptions,
+    assembly: &str,
+    controller: &'static str,
+    action: &'static str,
+) -> MethodRouter<Arc<AppState>> {
+    let display = format!("{assembly}.Controllers.{controller}Controller.{action} ({assembly})");
+    let mut state = CacheDataState::new(
+        app_state.cache.clone(),
+        app_state.distributed_lock.clone(),
+        options,
+        display,
+    );
+    state.controller_action = Some((controller, action));
+    cached_route(route, state)
+}
+
+fn cached_route(
+    route: MethodRouter<Arc<AppState>>,
+    state: CacheDataState,
+) -> MethodRouter<Arc<AppState>> {
+    route.map_action(|route| route.route_layer(from_fn_with_state(state, cache_data_middleware)))
 }
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CachedResponse {
     status_code: u16,
+    #[serde(default)]
+    is_string_result: Option<bool>,
     value: Box<RawValue>,
 }
 
 impl CachedResponse {
     fn into_response(self) -> Option<Response> {
         let status = StatusCode::from_u16(self.status_code).ok()?;
-        let mut response = if self.value.get().starts_with('"') {
+        let mut response = if self
+            .is_string_result
+            .unwrap_or_else(|| self.value.get().starts_with('"'))
+        {
             // 对齐 CachedResponse.ToObjectResult：字符串 JsonElement 恢复为字符串结果。
             let text = serde_json::from_str::<String>(self.value.get()).ok()?;
             crate::text_response::Text(text).into_response()
@@ -113,11 +143,7 @@ impl CachedResponse {
             let json: Bytes = common::json_helper::object_to_json(&self.value)
                 .ok()?
                 .into();
-            ObjectResponse {
-                internal_json: Some(json.clone()),
-                json,
-            }
-            .into_response()
+            ObjectResponse { json }.into_response()
         };
         *response.status_mut() = status;
         Some(response)
@@ -148,20 +174,23 @@ pub async fn cache_data_middleware(
         CacheAcquireResult::Locked(guard) => Some(guard),
         CacheAcquireResult::Bypass => None,
     };
-    let response = crate::object_response::CACHE_SERIALIZATION
-        .scope(state.options.ttl_seconds > 0, next.run(request))
-        .await;
+    let response = next.run(request).await;
     let object = response.extensions().get::<ObjectResponse>().cloned();
     if let Some(object) = object.filter(|object| !object.is_null())
-        && let Some(cache_json) = object.internal_json
         && state.options.ttl_seconds > 0
     {
-        let payload = std::str::from_utf8(&cache_json)
+        let payload = std::str::from_utf8(&object.json)
             .ok()
             .and_then(|json| RawValue::from_string(json.to_string()).ok())
             .and_then(|value| {
                 serde_json::to_vec(&CachedResponse {
                     status_code: response.status().as_u16(),
+                    is_string_result: Some(
+                        response
+                            .extensions()
+                            .get::<crate::response_format::OutputKind>()
+                            == Some(&crate::response_format::OutputKind::String),
+                    ),
                     value,
                 })
                 .ok()
@@ -209,7 +238,17 @@ async fn acquire_cache_guard(state: &CacheDataState, key: &str) -> CacheAcquireR
             .try_lock(key, Duration::from_secs(CACHE_LOCK_EXPIRY_SECONDS), 1)
             .await
         {
-            Ok(Some(guard)) => return CacheAcquireResult::Locked(guard),
+            Ok(Some(guard)) => {
+                if let Ok(Some(payload)) = state.cache.get_bytes(key).await
+                    && let Some(response) = serde_json::from_slice::<CachedResponse>(&payload)
+                        .ok()
+                        .and_then(CachedResponse::into_response)
+                {
+                    guard.release().await;
+                    return CacheAcquireResult::Hit(response);
+                }
+                return CacheAcquireResult::Locked(guard);
+            }
             Ok(None) => tokio::time::sleep(Duration::from_millis(CACHE_LOCK_RETRY_MILLIS)).await,
             Err(error) => {
                 warn!(target: "webapi.cache_data", cache_key = %key, %error, "获取响应缓存锁失败，已回源");
@@ -244,16 +283,21 @@ async fn build_cache_request_and_key(
         }
     };
     let (mut parts, body) = request.into_parts();
-    let route_values = RawPathParams::from_request_parts(&mut parts, &())
-        .await
-        .ok()
-        .map(|values| {
-            values
-                .iter()
-                .map(|(key, value)| (key.to_string(), value.to_string()))
-                .collect()
-        })
-        .unwrap_or_default();
+    let mut route_values: BTreeMap<String, String> =
+        RawPathParams::from_request_parts(&mut parts, &())
+            .await
+            .ok()
+            .map(|values| {
+                values
+                    .iter()
+                    .map(|(key, value)| (key.to_string(), value.to_string()))
+                    .collect()
+            })
+            .unwrap_or_default();
+    if let Some((controller, action)) = state.controller_action {
+        route_values.insert("controller".into(), controller.into());
+        route_values.insert("action".into(), action.into());
+    }
     let path = crate::request_path::value(&parts.uri, &parts.extensions).to_string();
     let original_path = parts
         .extensions
@@ -281,8 +325,36 @@ async fn build_cache_request_and_key(
         }),
     };
     let request = Request::from_parts(parts, body);
-    let key = serde_json::to_string(&key_data)
+    let key = common::json_helper::object_to_json(&key_data)
         .ok()
         .map(|seed| format!("CacheData_{}", md5_hash_data(&seed, StringEncoding::Hex)));
     Ok((request, key))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::response_format::OutputKind;
+
+    #[test]
+    fn cached_strings_preserve_legacy_and_explicit_output_kinds() {
+        for (payload, expected) in [
+            (
+                r#"{"statusCode":200,"value":"example"}"#,
+                OutputKind::String,
+            ),
+            (
+                r#"{"statusCode":200,"isStringResult":false,"value":"example"}"#,
+                OutputKind::Json,
+            ),
+            (
+                r#"{"statusCode":200,"isStringResult":true,"value":"example"}"#,
+                OutputKind::String,
+            ),
+        ] {
+            let cached: CachedResponse = serde_json::from_str(payload).unwrap();
+            let response = cached.into_response().unwrap();
+            assert!(response.extensions().get::<OutputKind>() == Some(&expected));
+        }
+    }
 }

@@ -30,6 +30,7 @@ pub struct QueueTaskQuery {
 }
 
 pub struct TaskSettingUpdate {
+    pub row_version: Option<u32>,
     pub parameter: Option<String>,
     pub semaphore: Option<i32>,
     pub cron: Option<String>,
@@ -177,7 +178,10 @@ impl<'a> QueueTaskManagement<'a> {
         active.status = Set(QueueTaskStatus::Pending);
         active.worker_id = Set(None);
         active.lease_expire_time = Set(None);
-        active.update_versioned(&tx).await.map_err(database_error)?;
+        active
+            .update_versioned(&tx)
+            .await
+            .map_err(repository_core::versioned::write_error)?;
         tx.commit().await.map_err(database_error)
     }
 
@@ -208,6 +212,7 @@ impl<'a> QueueTaskManagement<'a> {
             .await
             .map_err(database_error)?
             .ok_or_else(|| AppError::bad_request("无效的 taskSettingId"))?;
+        repository_core::versioned::ensure_row_version(&before.row_version, request.row_version)?;
         if request.semaphore.is_some_and(|value| value <= 0) {
             return Err(AppError::bad_request("任务并发值必须大于零"));
         }
@@ -234,7 +239,10 @@ impl<'a> QueueTaskManagement<'a> {
         active.is_enable = Set(request.is_enable);
         active.remark = Set(request.remark);
         active.update_user_id = Set(Some(actor_user_id));
-        let after = active.update_versioned(tx).await.map_err(database_error)?;
+        let after = active
+            .update_versioned(tx)
+            .await
+            .map_err(repository_core::versioned::write_error)?;
         Ok(TaskSettingChange { before, after })
     }
 
@@ -326,7 +334,10 @@ impl<'a> QueueTaskManagement<'a> {
         active.delete_time = Set(Some(Utc::now().into()));
         active.delete_user_id = Set(Some(actor_user_id));
         active.update_user_id = Set(Some(actor_user_id));
-        let after = active.update_versioned(tx).await.map_err(database_error)?;
+        let after = active
+            .update_versioned(tx)
+            .await
+            .map_err(repository_core::versioned::write_error)?;
         Ok(TaskSettingChange { before, after })
     }
 }

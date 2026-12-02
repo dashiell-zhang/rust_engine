@@ -33,7 +33,7 @@ pub async fn download_file(
             response.status()
         )));
     }
-    let target = folder.join(download_file_name(url, &response, file_name));
+    let target = folder.join(download_file_name(&response, file_name));
     let mut temporary_name = target.as_os_str().to_os_string();
     temporary_name.push(format!(".{}.download", uuid::Uuid::new_v4().simple()));
     let temporary = PathBuf::from(temporary_name);
@@ -71,8 +71,8 @@ pub async fn download_file(
     Ok(target)
 }
 
-/// 显式名称、filename*、filename、初始 URL 的优先顺序与源工具一致。
-fn download_file_name(url: &str, response: &Response, explicit: Option<&str>) -> String {
+/// 显式名称、filename*、filename、最终响应 URL 的优先顺序与源工具一致。
+fn download_file_name(response: &Response, explicit: Option<&str>) -> String {
     let disposition = response
         .headers()
         .get(header::CONTENT_DISPOSITION)
@@ -93,8 +93,7 @@ fn download_file_name(url: &str, response: &Response, explicit: Option<&str>) ->
                 .filter(|name| !name.trim().is_empty())
         })
         .or_else(|| {
-            let url = reqwest::Url::parse(url).ok()?;
-            let local = urlencoding::decode(url.path()).ok()?;
+            let local = urlencoding::decode(response.url().path()).ok()?;
             let name = local.rsplit(std::path::is_separator).next()?;
             let name = name.replace('+', " ");
             Some(String::from_utf8_lossy(&urlencoding::decode_binary(name.as_bytes())).into_owned())

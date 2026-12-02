@@ -79,6 +79,12 @@ impl LlmClient for OpenAiCompatibleClient {
             &format!("{} response is empty.", self.provider_name),
         )
         .await?;
+        if let Some(error) = wire.error {
+            return Err(LlmError::InvalidResponse(error_message(
+                error,
+                &self.provider_name,
+            )));
+        }
         Ok(ChatResponse {
             id: wire.id,
             model: wire.model.unwrap_or_default(),
@@ -93,7 +99,7 @@ impl LlmClient for OpenAiCompatibleClient {
                         index: choice.index,
                         message: ChatMessage {
                             role: parse_role(message.role.as_deref()),
-                            content: message.content.unwrap_or_default(),
+                            content: message.into_text().unwrap_or_default(),
                         },
                         finish_reason: choice.finish_reason,
                     })
@@ -134,12 +140,13 @@ impl LlmClient for OpenAiCompatibleClient {
                         let delta = choice.delta.unwrap_or_default();
                         Ok(ChatStreamChoiceDelta { index: choice.index, delta: ChatStreamDelta {
                             role: delta.role.as_deref().filter(|role| !role.trim().is_empty())
-                                .map(|role| parse_role(Some(role))), content: delta.content,
+                                .map(|role| parse_role(Some(role))), content: delta.into_text(),
                         }, finish_reason: choice.finish_reason })
                     }).collect::<Result<_, LlmError>>()?,
                     usage: wire.usage.map(WireUsage::into_usage),
                 };
             }
+            Err(LlmError::StreamParse(format!("{} stream ended before [DONE].", self.provider_name)))?;
         })
     }
 }
@@ -163,6 +170,9 @@ fn build_payload(request: &ChatRequest, stream: bool) -> Result<Payload, LlmErro
     }
     if let Some(extra) = &request.extra_body {
         payload.merge_extra(extra)?;
+        if !stream {
+            payload.remove("stream_options");
+        }
     }
     Ok(payload)
 }
@@ -182,10 +192,11 @@ fn error_message(error: crate::wire::ErrorValue, provider_name: &str) -> String 
     }
     let message = error.string_property("message");
     let mut details = Vec::new();
-    for key in ["code", "type"] {
-        if let Some(value) = error
-            .string_property(key)
-            .filter(|value| !value.trim().is_empty())
+    for value in [
+        error.code_property(),
+        error.string_property("type").map(str::to_owned),
+    ] {
+        if let Some(value) = value.filter(|value| !value.trim().is_empty())
             && !details.contains(&value)
         {
             details.push(value);
@@ -205,6 +216,17 @@ fn error_message(error: crate::wire::ErrorValue, provider_name: &str) -> String 
 struct WireMessage {
     role: Option<String>,
     content: Option<String>,
+    refusal: Option<String>,
+}
+impl WireMessage {
+    fn into_text(self) -> Option<String> {
+        let Some(refusal) = self.refusal.filter(|s| !s.is_empty()) else {
+            return self.content;
+        };
+        let mut text = self.content.unwrap_or_default();
+        text.push_str(&refusal);
+        Some(text)
+    }
 }
 #[derive(ProtocolModel)]
 struct WireUsage {
@@ -230,6 +252,7 @@ struct WireChoice {
 }
 #[derive(ProtocolModel)]
 struct WireResponse {
+    error: Option<crate::wire::ErrorValue>,
     id: Option<String>,
     model: Option<String>,
     choices: Option<Vec<Option<WireChoice>>>,

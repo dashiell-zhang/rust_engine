@@ -1,8 +1,5 @@
-/// 雪花标识生成器 crate
-///
-/// 提供基于 Snowflake 算法的分布式有序唯一 ID 生成能力
-/// 自动模式通过共享 Redis 原子占用节点并立即续期，失去有效租约时停止发号。
-/// 雪花标识生成器核心实现
+//! 在写入数据库前分配雪花 ID。服务应共享宿主创建的 `IdentifierGenerator`，多实例可以通过 Redis 租约分配节点。
+
 mod generator;
 pub mod layout;
 mod lease;

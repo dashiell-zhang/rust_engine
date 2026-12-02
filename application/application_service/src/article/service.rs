@@ -20,7 +20,7 @@ use application_runtime::context::{AppContext, CurrentUser};
 
 use crate::user::models::PageListDto;
 use crate::write_support::{
-    apply_soft_delete_audit_fields, build_create_audit_fields, page_offset, write_data_update_log,
+    apply_soft_delete_audit_fields, begin_serializable, build_create_audit_fields, page_offset,
     write_data_update_log_with_connection,
 };
 
@@ -68,7 +68,8 @@ impl<'a> ArticleService<'a> {
         }
 
         let categories = query
-            .order_by_desc(category::Column::Id)
+            .order_by_asc(category::Column::Sort)
+            .order_by_asc(category::Column::Id)
             .signed_page(skip, params.page_size)
             .all(self.context.db)
             .await
@@ -96,6 +97,7 @@ impl<'a> ArticleService<'a> {
                     .parent_id
                     .and_then(|pid| parents.iter().find(|p| p.id == pid).map(|p| p.name.clone()));
                 CategoryDto {
+                    row_version: repository_core::versioned::row_version_number(&item.row_version),
                     id: item.id.to_string(),
                     name: item.name,
                     remark: item.remark,
@@ -168,6 +170,7 @@ impl<'a> ArticleService<'a> {
         };
 
         Ok(Some(CategoryDto {
+            row_version: repository_core::versioned::row_version_number(&model.row_version),
             id: model.id.to_string(),
             name: model.name,
             remark: model.remark,
@@ -188,7 +191,8 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("栏目名称不可以为空"));
         }
 
-        validate_category_parent(self.context.db, dto.parent_id, None).await?;
+        let tx = begin_serializable(self.context.db).await?;
+        validate_category_parent(&tx, dto.parent_id, None).await?;
 
         let id = self
             .context
@@ -218,12 +222,13 @@ impl<'a> ArticleService<'a> {
         };
 
         model
-            .insert_versioned(self.context.db)
+            .insert_versioned(&tx)
             .await
             .map_err(|e| AppError::internal(format!("创建栏目失败: {e}")))?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            &tx,
+            self.context.id_generator,
             "Category",
             id,
             "create",
@@ -233,6 +238,7 @@ impl<'a> ArticleService<'a> {
         )
         .await?;
 
+        tx.commit().await.map_err(to_app_error)?;
         Ok(id.to_string())
     }
 
@@ -251,12 +257,12 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("栏目名称不可以为空"));
         }
 
-        validate_category_parent(self.context.db, dto.parent_id, Some(category_id)).await?;
+        let tx = begin_serializable(self.context.db).await?;
 
         let model = category::Entity::find()
             .filter(category::Column::Id.eq(category_id))
             .not_deleted(category::Column::DeleteTime)
-            .one(self.context.db)
+            .one(&tx)
             .await
             .map_err(to_app_error)?;
 
@@ -264,6 +270,8 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("无效的 categoryId"));
         };
 
+        repository_core::versioned::ensure_row_version(&model.row_version, dto.row_version)?;
+        validate_category_parent(&tx, dto.parent_id, Some(category_id)).await?;
         let before_log = json!({
             "id": model.id,
             "name": model.name,
@@ -278,12 +286,13 @@ impl<'a> ArticleService<'a> {
         active.remark = Set(dto.remark);
 
         let updated_model = active
-            .update_versioned(self.context.db)
+            .update_versioned(&tx)
             .await
-            .map_err(|e| AppError::internal(format!("更新栏目失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            &tx,
+            self.context.id_generator,
             "Category",
             category_id,
             "update",
@@ -299,6 +308,7 @@ impl<'a> ArticleService<'a> {
         )
         .await?;
 
+        tx.commit().await.map_err(to_app_error)?;
         Ok(true)
     }
 
@@ -308,10 +318,11 @@ impl<'a> ArticleService<'a> {
         category_id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
+        let tx = begin_serializable(self.context.db).await?;
         let model = category::Entity::find()
             .filter(category::Column::Id.eq(category_id))
             .not_deleted(category::Column::DeleteTime)
-            .one(self.context.db)
+            .one(&tx)
             .await
             .map_err(to_app_error)?;
 
@@ -323,7 +334,7 @@ impl<'a> ArticleService<'a> {
         let has_child = category::Entity::find()
             .filter(category::Column::ParentId.eq(category_id))
             .not_deleted(category::Column::DeleteTime)
-            .count(self.context.db)
+            .count(&tx)
             .await
             .map_err(to_app_error)?
             > 0;
@@ -333,7 +344,7 @@ impl<'a> ArticleService<'a> {
         let has_article = article::Entity::find()
             .filter(article::Column::CategoryId.eq(category_id))
             .not_deleted(article::Column::DeleteTime)
-            .count(self.context.db)
+            .count(&tx)
             .await
             .map_err(to_app_error)?
             > 0;
@@ -356,12 +367,13 @@ impl<'a> ArticleService<'a> {
         );
 
         active
-            .update_versioned(self.context.db)
+            .update_versioned(&tx)
             .await
-            .map_err(|e| AppError::internal(format!("删除栏目失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            &tx,
+            self.context.id_generator,
             "Category",
             category_id,
             "delete",
@@ -374,6 +386,7 @@ impl<'a> ArticleService<'a> {
         )
         .await?;
 
+        tx.commit().await.map_err(to_app_error)?;
         Ok(true)
     }
 
@@ -427,6 +440,7 @@ impl<'a> ArticleService<'a> {
                     .find(|c| c.id == item.category_id)
                     .map(|c| c.name.clone());
                 ArticleDto {
+                    row_version: repository_core::versioned::row_version_number(&item.row_version),
                     id: item.id.to_string(),
                     category_id: item.category_id.to_string(),
                     category_name,
@@ -471,6 +485,7 @@ impl<'a> ArticleService<'a> {
             .map(|c| c.name);
 
         Ok(Some(ArticleDto {
+            row_version: repository_core::versioned::row_version_number(&model.row_version),
             id: model.id.to_string(),
             category_id: model.category_id.to_string(),
             category_name,
@@ -819,11 +834,8 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("文章标题不可以为空"));
         }
 
-        let category_id = dto
-            .category_id
-            .trim()
-            .parse::<i64>()
-            .map_err(|error| AppError::internal(format!("文章栏目 ID 转换失败: {error}")))?;
+        let category_id = parse_article_category(&dto.category_id)?;
+        ensure_article_category(db, category_id).await?;
 
         let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref())?;
         let id = self
@@ -901,11 +913,9 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("无效的 articleId"));
         };
 
-        let category_id = dto
-            .category_id
-            .trim()
-            .parse::<i64>()
-            .map_err(|error| AppError::internal(format!("文章栏目 ID 转换失败: {error}")))?;
+        repository_core::versioned::ensure_row_version(&model.row_version, dto.row_version)?;
+        let category_id = parse_article_category(&dto.category_id)?;
+        ensure_article_category(db, category_id).await?;
 
         let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref())?;
 
@@ -938,7 +948,7 @@ impl<'a> ArticleService<'a> {
         let updated_model = active
             .update_versioned(db)
             .await
-            .map_err(|e| AppError::internal(format!("更新文章失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
         write_data_update_log_with_connection(
             db,
@@ -1020,7 +1030,7 @@ impl<'a> ArticleService<'a> {
         active
             .update_versioned(db)
             .await
-            .map_err(|e| AppError::internal(format!("删除文章失败: {e}")))?;
+            .map_err(repository_core::versioned::write_error)?;
 
         write_data_update_log_with_connection(
             db,
@@ -1080,8 +1090,24 @@ async fn load_category_map(
 }
 
 /// 校验父栏目存在、未删除且不会形成循环引用
+fn parse_article_category(value: &str) -> Result<i64, AppError> {
+    value
+        .trim()
+        .parse()
+        .map_err(|_| AppError::bad_request("所选栏目不存在或已删除，请重新选择"))
+}
+
+async fn ensure_article_category(db: &impl ConnectionTrait, id: i64) -> Result<(), AppError> {
+    category::Entity::find_by_id(id)
+        .one(db)
+        .await
+        .map_err(to_app_error)?
+        .map(|_| ())
+        .ok_or_else(|| AppError::bad_request("所选栏目不存在或已删除，请重新选择"))
+}
+
 async fn validate_category_parent(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl ConnectionTrait,
     parent_id: Option<i64>,
     current_category_id: Option<i64>,
 ) -> Result<(), AppError> {
@@ -1094,7 +1120,7 @@ async fn validate_category_parent(
     }
 
     if current_category_id == Some(parent_id) {
-        return Err(AppError::bad_request("父级栏目不可以指向自身"));
+        return Err(AppError::bad_request("父级栏目不能选择自身或子栏目"));
     }
 
     let mut cursor = Some(parent_id);
@@ -1107,7 +1133,7 @@ async fn validate_category_parent(
         visited.push(category_id);
 
         if current_category_id == Some(category_id) {
-            return Err(AppError::bad_request("父级栏目不可以指向子栏目"));
+            return Err(AppError::bad_request("父级栏目不能选择自身或子栏目"));
         }
 
         let parent = category::Entity::find()
@@ -1118,7 +1144,7 @@ async fn validate_category_parent(
             .map_err(to_app_error)?;
 
         let Some(parent) = parent else {
-            return Err(AppError::bad_request("指定的父级栏目不存在或已删除"));
+            return Err(AppError::bad_request("父栏目不存在或已删除，请重新选择"));
         };
 
         cursor = parent.parent_id;
@@ -1189,7 +1215,7 @@ mod webapi_impl {
     use std::future::Future;
     use std::pin::Pin;
 
-    use crate::{file::service::FileService, write_support::begin_transaction};
+    use crate::{file::service::FileService, write_support::begin_serializable};
     use application_interface::error::AppError;
     use application_model::article::models::{
         ArticleClickDto, ArticleDto, ArticlePageListDto, CategoryDto, CategoryPageListDto,
@@ -1303,6 +1329,21 @@ mod webapi_impl {
             }
         }
 
+        async fn lock_category(
+            &self,
+            id: Option<i64>,
+        ) -> Result<Option<distributed_lock::LockGuard>, AppError> {
+            let Some(id) = id else {
+                return Ok(None);
+            };
+            Ok(Some(
+                self.context
+                    .distributed_lock
+                    .lock(&format!("Site:Category:{id}"), std::time::Duration::ZERO, 1)
+                    .await?,
+            ))
+        }
+
         fn file_service(&self) -> Option<FileService<'a>> {
             self.context.file.map(FileService::new)
         }
@@ -1391,6 +1432,7 @@ mod webapi_impl {
             dto: EditCategoryDto,
             current_user: &CurrentUser,
         ) -> Result<String, AppError> {
+            let _category = self.lock_category(dto.parent_id).await?;
             let result = ArticleService::new(self.context.app)
                 .create_category(dto, current_user)
                 .await?;
@@ -1405,6 +1447,7 @@ mod webapi_impl {
             dto: EditCategoryDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
+            let _category = self.lock_category(dto.parent_id).await?;
             let result = ArticleService::new(self.context.app)
                 .update_category(category_id, dto, current_user)
                 .await?;
@@ -1419,6 +1462,7 @@ mod webapi_impl {
             category_id: i64,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
+            let _category = self.lock_category(Some(category_id)).await?;
             let result = ArticleService::new(self.context.app)
                 .delete_category(category_id, current_user)
                 .await?;
@@ -1462,11 +1506,14 @@ mod webapi_impl {
             upload_key: i64,
             current_user: &CurrentUser,
         ) -> Result<String, AppError> {
+            let _category = self
+                .lock_category(Some(super::parse_article_category(&dto.category_id)?))
+                .await?;
             let file_service = self
                 .file_service()
                 .ok_or_else(|| AppError::internal("文件服务未配置"))?;
             let content_file_id_list = dto.content_file_id_list.clone();
-            let tx = begin_transaction(self.context.app.db).await?;
+            let tx = begin_serializable(self.context.app.db).await?;
             let changes = PublicArticleChanges {
                 recommendations: dto.is_display && dto.is_recommend,
                 navigation: dto.is_display,
@@ -1489,12 +1536,12 @@ mod webapi_impl {
                 )
                 .await?;
             file_service
-                .bind_files_with_connection(
+                .sync_cover_files_with_connection(
                     &tx,
                     "Article",
-                    "cover",
                     upload_key,
                     article_id,
+                    &[],
                     current_user,
                 )
                 .await?;
@@ -1514,11 +1561,15 @@ mod webapi_impl {
             upload_key: i64,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
+            let _category = self
+                .lock_category(Some(super::parse_article_category(&dto.category_id)?))
+                .await?;
             let file_service = self
                 .file_service()
                 .ok_or_else(|| AppError::internal("文件服务未配置"))?;
             let content_file_id_list = dto.content_file_id_list.clone();
-            let tx = begin_transaction(self.context.app.db).await?;
+            let removed_cover_file_ids = dto.removed_cover_file_ids.clone();
+            let tx = begin_serializable(self.context.app.db).await?;
             let changes = ArticleService::new(self.context.app)
                 .update_article_with_connection(&tx, article_id, dto, current_user)
                 .await?;
@@ -1533,12 +1584,12 @@ mod webapi_impl {
                 )
                 .await?;
             file_service
-                .bind_files_with_connection(
+                .sync_cover_files_with_connection(
                     &tx,
                     "Article",
-                    "cover",
                     upload_key,
                     article_id,
+                    &removed_cover_file_ids,
                     current_user,
                 )
                 .await?;
@@ -1558,7 +1609,7 @@ mod webapi_impl {
             let file_service = self
                 .file_service()
                 .ok_or_else(|| AppError::internal("文件服务未配置"))?;
-            let tx = begin_transaction(self.context.app.db).await?;
+            let tx = begin_serializable(self.context.app.db).await?;
             let changes = ArticleService::new(self.context.app)
                 .delete_article_with_connection(&tx, article_id, current_user)
                 .await?;

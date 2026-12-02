@@ -64,6 +64,16 @@ impl LlmClient for OpenAiResponsesClient {
     async fn chat(&self, request: ChatRequest) -> Result<ChatResponse, LlmError> {
         self.validate(&request)?;
         let body = build_payload(&request, false)?;
+        if request
+            .extra_body
+            .as_ref()
+            .and_then(|values| values.get("background"))
+            .is_some_and(|raw| raw.get().trim() == "true")
+        {
+            return Err(LlmError::InvalidRequest(
+                "Non-streaming Responses calls require background to be false or omitted.".into(),
+            ));
+        }
 
         let response = self
             .http_client
@@ -101,6 +111,8 @@ impl LlmClient for OpenAiResponsesClient {
             crate::http_response::ensure_success(&response)?;
 
             let mut lines = crate::streaming::lines(response);
+            let mut response_model = request.model.clone();
+            let mut response_id = None;
 
             while let Some(line) = lines.next().await {
                 let line = line?;
@@ -115,10 +127,20 @@ impl LlmClient for OpenAiResponsesClient {
                     .map_err(|_| LlmError::StreamParse("OpenAI Responses stream returned invalid JSON.".into()))?;
                 let wire = wire.ok_or_else(|| LlmError::StreamParse("OpenAI Responses stream returned an empty JSON payload.".into()))?;
 
-                if let Some(chunk) = map_stream_event(wire, &request.model)? {
+                if wire.event_type.as_deref() == Some("response.created") {
+                    if let Some(response) = wire.response {
+                        response_model = response.model.unwrap_or(response_model);
+                        response_id = response.id.or(response_id);
+                    }
+                    continue;
+                }
+                let completed = wire.event_type.as_deref() == Some("response.completed");
+                if let Some(chunk) = map_stream_event(wire, &response_model, response_id.as_deref())? {
                     yield chunk;
                 }
+                if completed { return; }
             }
+            Err(LlmError::StreamParse("OpenAI Responses stream ended before response.completed or [DONE].".into()))?;
         })
     }
 }
@@ -166,6 +188,33 @@ fn role_to_string(role: &ChatRole) -> &'static str {
 
 /// 映射非流式响应
 fn map_response(dto: ResponseDto, fallback_model: &str) -> Result<ChatResponse, LlmError> {
+    match dto.status.as_deref() {
+        Some("failed") => {
+            let error = dto.error.unwrap_or_default();
+            return Err(LlmError::InvalidRequest(with_error_code(
+                error
+                    .message
+                    .unwrap_or_else(|| "OpenAI Responses response failed.".into()),
+                error.code.as_deref(),
+            )));
+        }
+        Some("incomplete") => {
+            let reason = dto
+                .incomplete_details
+                .and_then(|details| details.reason)
+                .filter(|value| !value.trim().is_empty());
+            return Err(LlmError::InvalidRequest(reason.map_or_else(
+                || "OpenAI Responses response is incomplete.".into(),
+                |reason| format!("OpenAI Responses response is incomplete: {reason}"),
+            )));
+        }
+        Some(status @ ("queued" | "in_progress")) => {
+            return Err(LlmError::InvalidRequest(format!(
+                "OpenAI Responses has not finished (status: {status})."
+            )));
+        }
+        _ => {}
+    }
     let content = extract_output_text(&dto)?;
     let choice = ChatChoice {
         index: 0,
@@ -188,10 +237,11 @@ fn map_response(dto: ResponseDto, fallback_model: &str) -> Result<ChatResponse, 
 fn map_stream_event(
     dto: ResponseStreamEventDto,
     fallback_model: &str,
+    fallback_id: Option<&str>,
 ) -> Result<Option<ChatStreamChunk>, LlmError> {
     match dto.event_type.as_deref().unwrap_or_default() {
         "response.output_text.delta" => Ok(Some(ChatStreamChunk {
-            id: dto.response_id,
+            id: dto.response_id.or_else(|| fallback_id.map(str::to_owned)),
             model: fallback_model.to_string(),
             choices: vec![ChatStreamChoiceDelta {
                 index: 0,
@@ -347,7 +397,7 @@ struct ResponseStreamEventDto {
 }
 
 /// Responses API 错误详情
-#[derive(ProtocolModel)]
+#[derive(ProtocolModel, Default)]
 struct ResponseErrorDto {
     code: Option<String>,
     message: Option<String>,

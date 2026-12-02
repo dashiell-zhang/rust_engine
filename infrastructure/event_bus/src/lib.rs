@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures_util::FutureExt;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use std::{any::TypeId, collections::HashMap, future::Future, pin::Pin, sync::Arc};
+use std::{collections::HashMap, future::Future, pin::Pin, sync::Arc};
 use uuid::Uuid;
 
 pub type EventResult<T> = Result<T, String>;
@@ -29,7 +29,6 @@ pub struct EventBusOptions {
     pub connection: String,
     pub retention_milliseconds: u64,
     pub poll_interval_milliseconds: u64,
-    pub retry_interval_milliseconds: u64,
     pub cleanup_interval_milliseconds: u64,
     pub batch_size: usize,
 }
@@ -41,7 +40,6 @@ impl Default for EventBusOptions {
             connection: String::new(),
             retention_milliseconds: 3_600_000,
             poll_interval_milliseconds: 1000,
-            retry_interval_milliseconds: 1000,
             cleanup_interval_milliseconds: 60_000,
             batch_size: 100,
         }
@@ -61,7 +59,6 @@ impl EventBusOptions {
         }
         for interval in [
             self.poll_interval_milliseconds,
-            self.retry_interval_milliseconds,
             self.cleanup_interval_milliseconds,
         ] {
             if !(1..=4_294_967_294).contains(&interval) {
@@ -76,7 +73,7 @@ impl EventBusOptions {
 pub struct EventEnvelope {
     pub event_id: Uuid,
     pub event_name: String,
-    pub payload: String,
+    pub payload: Option<String>,
 }
 #[derive(Clone, Debug)]
 pub struct EventRecord {
@@ -152,17 +149,34 @@ impl EventPublisher {
         message: &E,
         stopping: &CancellationToken,
     ) -> EventResult<()> {
+        self.publish_named(E::NAME, Some(message), stopping).await
+    }
+
+    pub async fn notify(&self, name: &str) -> EventResult<()> {
+        self.publish_named::<()>(name, None, &CancellationToken::new())
+            .await
+    }
+
+    pub async fn publish_named<T: Serialize>(
+        &self,
+        name: &str,
+        parameter: Option<&T>,
+        stopping: &CancellationToken,
+    ) -> EventResult<()> {
+        validate_name(name)?;
         if stopping.is_cancelled() {
             return Err("事件操作已取消".into());
         }
-        validate_name(E::NAME)?;
+        let payload = parameter
+            .map(common::json_helper::web_object_to_json)
+            .transpose()
+            .map_err(|error| error.to_string())?;
         self.transport
             .append_with_cancellation(
                 EventEnvelope {
                     event_id: Uuid::new_v4(),
-                    event_name: E::NAME.into(),
-                    payload: common::json_helper::web_object_to_json(message)
-                        .map_err(|error| error.to_string())?,
+                    event_name: name.to_owned(),
+                    payload,
                 },
                 stopping,
             )
@@ -179,17 +193,19 @@ impl EventPublisher {
 pub fn validate_name(name: &str) -> EventResult<()> {
     if name.trim().is_empty() {
         Err("事件名称不能为空".into())
+    } else if name.encode_utf16().count() > 1024 {
+        Err("事件名称不能超过 1024 个字符".into())
     } else {
         Ok(())
     }
 }
 
 type HandlerFuture = Pin<Box<dyn Future<Output = EventResult<()>> + Send>>;
-type Handler = dyn Fn(String, CancellationToken) -> HandlerFuture + Send + Sync;
+type Handler = dyn Fn(Option<String>, CancellationToken) -> HandlerFuture + Send + Sync;
 
-/// 每次监听调用（包括重试）独立创建的处理器；异步资源由 close 释放。
+/// 每次监听调用独立创建的处理器；异步资源由 close 释放。
 #[async_trait]
-pub trait EventHandler<E: Event>: Send {
+pub trait EventHandler<E>: Send {
     async fn handle(&mut self, event: E, stopping: CancellationToken) -> EventResult<()>;
 
     /// 参数解析、处理成功或失败后均调用；不另起释放任务，遵守宿主停机预算。
@@ -202,7 +218,7 @@ struct CallbackHandler<F>(Arc<F>);
 #[async_trait]
 impl<E, F, Fut> EventHandler<E> for CallbackHandler<F>
 where
-    E: Event,
+    E: Send + 'static,
     F: Fn(E, CancellationToken) -> Fut + Send + Sync,
     Fut: Future<Output = EventResult<()>> + Send,
 {
@@ -218,9 +234,44 @@ pub(crate) struct Listener {
 #[derive(Default)]
 pub struct EventListenerRegistry {
     pub(crate) listeners: HashMap<String, Vec<Listener>>,
-    event_types: HashMap<String, TypeId>,
 }
 impl EventListenerRegistry {
+    pub fn is_empty(&self) -> bool {
+        self.listeners.is_empty()
+    }
+
+    fn register(&mut self, name: &str, identity: &str) -> EventResult<&mut Vec<Listener>> {
+        validate_name(name)?;
+        if identity.trim().is_empty() {
+            return Err("监听标识不能为空".into());
+        }
+        let listeners = self.listeners.entry(name.to_owned()).or_default();
+        if listeners
+            .iter()
+            .any(|listener| listener.identity == identity)
+        {
+            return Err(format!("监听重复注册: {identity}"));
+        }
+        Ok(listeners)
+    }
+
+    pub fn subscribe_notification<F, Fut>(
+        &mut self,
+        name: &str,
+        identity: &str,
+        handler: F,
+    ) -> EventResult<()>
+    where
+        F: Fn(CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = EventResult<()>> + Send + 'static,
+    {
+        self.register(name, identity)?.push(Listener {
+            identity: identity.into(),
+            invoke: Arc::new(move |_, token| Box::pin(handler(token))),
+        });
+        Ok(())
+    }
+
     /// 普通闭包监听；需要统一异步释放的独立服务使用 subscribe_factory。
     pub fn subscribe<E, F, Fut>(&mut self, identity: &str, handler: F) -> EventResult<()>
     where
@@ -232,32 +283,43 @@ impl EventListenerRegistry {
         self.subscribe_factory::<E, _, _>(identity, move || Ok(CallbackHandler(handler.clone())))
     }
 
-    /// 工厂先创建本次作用域，再解析事件；每次重试重新创建，调用结束后等待 close。
+    /// 工厂先创建本次作用域，再解析事件；调用结束后等待 close。
     pub fn subscribe_factory<E, F, H>(&mut self, identity: &str, factory: F) -> EventResult<()>
     where
         E: Event,
         F: Fn() -> EventResult<H> + Send + Sync + 'static,
         H: EventHandler<E> + 'static,
     {
-        validate_name(E::NAME)?;
-        if identity.trim().is_empty() {
-            return Err("监听标识不能为空".into());
-        }
-        if self
-            .event_types
-            .get(E::NAME)
-            .is_some_and(|existing| *existing != TypeId::of::<E>())
-        {
-            return Err(format!("事件名称冲突: {}", E::NAME));
-        }
-        let listeners = self.listeners.entry(E::NAME.into()).or_default();
-        if listeners
-            .iter()
-            .any(|listener| listener.identity == identity)
-        {
-            return Err(format!("监听重复注册: {identity}"));
-        }
-        self.event_types.insert(E::NAME.into(), TypeId::of::<E>());
+        self.subscribe_named_factory(E::NAME, identity, factory)
+    }
+
+    pub fn subscribe_named<E, F, Fut>(
+        &mut self,
+        name: &str,
+        identity: &str,
+        handler: F,
+    ) -> EventResult<()>
+    where
+        E: DeserializeOwned + Send + 'static,
+        F: Fn(E, CancellationToken) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = EventResult<()>> + Send + 'static,
+    {
+        let handler = Arc::new(handler);
+        self.subscribe_named_factory(name, identity, move || Ok(CallbackHandler(handler.clone())))
+    }
+
+    pub fn subscribe_named_factory<E, F, H>(
+        &mut self,
+        name: &str,
+        identity: &str,
+        factory: F,
+    ) -> EventResult<()>
+    where
+        E: DeserializeOwned + Send + 'static,
+        F: Fn() -> EventResult<H> + Send + Sync + 'static,
+        H: EventHandler<E> + 'static,
+    {
+        let listeners = self.register(name, identity)?;
         let factory = Arc::new(factory);
         listeners.push(Listener {
             identity: identity.into(),
@@ -266,14 +328,17 @@ impl EventListenerRegistry {
                 Box::pin(async move {
                     let mut handler = factory()?;
                     let invoked = std::panic::AssertUnwindSafe(async {
-                        let event = common::json_helper::input::web_protocol::<E>(&payload)
+                        let payload = payload
+                            .as_deref()
+                            .ok_or("监听方法要求有参数，但事件记录缺少参数")?;
+                        let event = common::json_helper::input::web_protocol::<E>(payload)
                             .map_err(|error| error.to_string())?;
                         handler.handle(event, token).await
                     })
                     .catch_unwind()
                     .await;
                     // 与异步作用域一致：即使解析/执行发生展开型 panic，也先等待释放；
-                    // 释放失败优先返回，成功后再把原 panic 交给外层统一报告并重试。
+                    // 释放失败优先返回，成功后再把原 panic 交给外层统一报告。
                     let closed = std::panic::AssertUnwindSafe(async { handler.close().await })
                         .catch_unwind()
                         .await;

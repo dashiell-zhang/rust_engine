@@ -1,7 +1,7 @@
 use crate::openapi::user::UserApiDoc;
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
-use webapi_core::cache_data::{CacheDataOptions, cache_method_router_with_options};
+use webapi_core::cache_data::{CacheDataOptions, cache_controller_method_router};
 use webapi_core::host::features::WebApiFeature;
 
 /// 用户特性
@@ -20,11 +20,13 @@ impl WebApiFeature for UserFeature {
         vec![
             webapi_core::endpoint!(crate::handlers::user::get_user).configure_action(
                 |route, app_state| {
-                    cache_method_router_with_options(
+                    cache_controller_method_router(
                         route,
                         app_state.clone(),
                         CacheDataOptions::with_authorization(60),
-                        concat!(module_path!(), "::get_user"),
+                        "Client.WebAPI",
+                        "User",
+                        "GetUser",
                     )
                 },
             ),

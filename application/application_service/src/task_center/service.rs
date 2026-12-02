@@ -8,7 +8,7 @@ use crate::write_support::{
     begin_transaction, normalize_optional_text, page_offset, write_data_update_log_with_connection,
 };
 use application_interface::error::AppError;
-use application_model::events::TaskSettingChangedEvent;
+use application_model::events::TASK_SETTING_CHANGED;
 use application_runtime::context::{AppContext, CurrentUser, TaskCenterContext};
 use chrono::Utc;
 use queue_task_database::{
@@ -31,11 +31,7 @@ impl<'a> TaskCenterService<'a> {
     }
 
     async fn notify_setting_changed(&self, id: i64) {
-        if let Err(error) = self
-            .event_publisher
-            .publish(&TaskSettingChangedEvent {})
-            .await
-        {
+        if let Err(error) = self.event_publisher.notify(TASK_SETTING_CHANGED).await {
             tracing::warn!(task_setting_id = id, %error, "任务配置已保存，变更通知发布失败，将由定期刷新同步");
         }
     }
@@ -78,6 +74,7 @@ impl<'a> TaskCenterService<'a> {
                 id,
                 current_user.user_id,
                 TaskSettingUpdate {
+                    row_version: dto.row_version,
                     parameter: dto.parameter,
                     semaphore: dto.semaphore,
                     cron: dto.cron,
@@ -292,6 +289,7 @@ fn parse_json_text(value: &str, error_message: &str) -> Result<(), AppError> {
 /// 组装任务配置返回模型
 fn build_task_setting_dto(model: task_setting::Model) -> TaskSettingDto {
     TaskSettingDto {
+        row_version: repository_core::versioned::row_version_number(&model.row_version),
         id: model.id.to_string(),
         name: model.name,
         category: model.category,

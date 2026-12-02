@@ -1,7 +1,7 @@
 use crate::openapi::authorize::AuthorizeApiDoc;
 use utoipa::OpenApi;
 use utoipa::openapi::OpenApi as OpenApiDocument;
-use webapi_core::cache_data::{CacheDataOptions, cache_method_router_with_options};
+use webapi_core::cache_data::{CacheDataOptions, cache_controller_method_router};
 use webapi_core::host::features::WebApiFeature;
 use webapi_core::queue_limit::{QueueLimitOptions, queue_limit_method_router};
 
@@ -28,11 +28,11 @@ impl WebApiFeature for AuthorizeFeature {
             webapi_core::endpoint!(crate::handlers::authorize::send_sms_verify_code),
             webapi_core::endpoint!(crate::handlers::authorize::get_function_list).configure_action(
                 |route, app_state| {
-                    cache_method_router_with_options(
+                    cache_controller_method_router(
                         route,
                         app_state.clone(),
                         CacheDataOptions::with_authorization(60),
-                        concat!(module_path!(), "::get_function_list"),
+                        "Client.WebAPI", "Authorize", "GetFunctionList",
                     )
                 },
             ),
@@ -42,7 +42,7 @@ impl WebApiFeature for AuthorizeFeature {
                         route,
                         app_state.distributed_lock.clone(),
                         QueueLimitOptions::rejecting_with_authorization(1),
-                        concat!(module_path!(), "::update_password_by_sms"),
+                        "Client.WebAPI.Controllers.AuthorizeController.UpdatePasswordBySMS (Client.WebAPI)",
                     )
                 }),
             webapi_core::endpoint!(crate::handlers::authorize::update_password_by_old_password)
@@ -51,7 +51,7 @@ impl WebApiFeature for AuthorizeFeature {
                         route,
                         app_state.distributed_lock.clone(),
                         QueueLimitOptions::rejecting_with_authorization(1),
-                        concat!(module_path!(), "::update_password_by_old_password"),
+                        "Client.WebAPI.Controllers.AuthorizeController.UpdatePasswordByOldPassword (Client.WebAPI)",
                     )
                 }),
         ]

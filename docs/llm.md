@@ -85,10 +85,11 @@ let category = result.answers.get("category").and_then(|a| a.choice.as_deref());
 
 ## 扩展与使用限制
 
-- `extra_body` 传入温度、输出数量等协议参数，与基础字段重名会报错。
+- ExtraBody 用 JSON 对象传入温度、输出数量等额外协议参数。嵌套对象也不能有重复属性，与基础请求字段重名时返回错误。
 - `LlmClientFactory` 可替换协议客户端；`LlmModelConfigResolver` 可替换配置来源，无需修改 HTTP 处理器。
 - 默认配置解析器读取业务写库，不缓存模型配置。
 - 流式请求的响应头期限为 120 秒，后续正文随流消费与释放结束。
+- 流式调用需要收到对应协议的结束标记。中途断开时返回错误，调用方应将已展示的文本标记为不完整。
 - 公共响应保留模型、候选、结束原因和可空用量；提供商是否返回某字段由具体协议决定。
 
 服务契约见[LlmInvokeService](../application/application_interface/src/services/llm_invoke.rs)。

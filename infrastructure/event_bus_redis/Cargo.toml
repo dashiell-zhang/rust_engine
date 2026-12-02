@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-common = { path = "../common" }
+common = { path = "../common", default-features = false }
 event_bus = { path = "../event_bus" }
 async-trait = "0.1.92"
 chrono = "0.4.45"

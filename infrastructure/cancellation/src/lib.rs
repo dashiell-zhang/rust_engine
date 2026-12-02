@@ -1,5 +1,15 @@
 //! 跨组件的协作取消契约，不依赖应用模型或方法代理。
 
+//! ```
+//! use cancellation::{CancellationToken, check};
+//!
+//! let stop = CancellationToken::new();
+//! let task = stop.child_token();
+//! assert!(check(&task).is_ok());
+//! stop.cancel();
+//! assert!(check(&task).is_err());
+//! ```
+
 pub use tokio_util::sync::CancellationToken;
 
 /// 当前操作已取消；转换为组件错误时须保留取消分类。

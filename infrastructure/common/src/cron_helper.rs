@@ -12,8 +12,8 @@ const DAY: usize = 3;
 const MONTH: usize = 4;
 const WEEKDAY: usize = 5;
 const YEAR: usize = 6;
-const UNSPECIFIED: u32 = 98;
-const ALL: u32 = 99;
+const UNSPECIFIED: u32 = u32::MAX;
+const ALL: u32 = u32::MAX - 1;
 
 #[derive(Clone, Debug)]
 pub struct CronError(String);
@@ -86,11 +86,10 @@ impl FromStr for CronExpression {
         };
         let expression = expression.to_ascii_uppercase();
         let fields: Vec<_> = expression.split_ascii_whitespace().collect();
-        if fields.len() < 6 {
-            return Err(invalid("Cron 至少需要秒、分、时、日、月、星期六个字段"));
+        if !(6..=7).contains(&fields.len()) {
+            return Err(invalid("Cron 表达式必须包含 6 或 7 个字段"));
         }
-        // 与参考解析器一致：可选第七项为年，后续项不参与表达式。
-        for (field, value) in fields.iter().take(7).enumerate() {
+        for (field, value) in fields.iter().enumerate() {
             if (field == DAY || field == WEEKDAY) && value.contains('L') && value.contains(',') {
                 return Err(invalid("L 和 LW 不能与其他日期混用"));
             }
@@ -126,6 +125,16 @@ impl CronExpression {
         if item.is_empty() {
             return Ok(());
         }
+        let step = if let Some((_, step)) = item.split_once('/') {
+            let step = step
+                .parse::<i32>()
+                .ok()
+                .filter(|n| *n > 0)
+                .ok_or_else(|| invalid("Cron 步长必须为正整数"))?;
+            step as u32
+        } else {
+            1
+        };
         if item == "?" {
             if field != DAY && field != WEEKDAY {
                 return Err(invalid("? 只用于日期或星期"));
@@ -158,9 +167,8 @@ impl CronExpression {
             let start = named_value(name, field)?;
             let suffix = &item[3..];
             if let Some(end) = suffix.strip_prefix('-') {
-                // 名称范围按参考实现递增一；步长应使用数字范围声明。
                 let end = named_value(end.get(..3).ok_or_else(|| invalid("范围终点无效"))?, field)?;
-                return self.add(start, Some(end), 1, field);
+                return self.add(start, Some(end), step, field);
             }
             if field == WEEKDAY && !suffix.is_empty() {
                 if let Some(nth) = suffix.strip_prefix('#') {
@@ -204,7 +212,7 @@ impl CronExpression {
             return self.add(number(value)?, None, 0, field);
         }
         let (range, increment) = match item.split_once('/') {
-            Some((value, increment)) => (value, Some(number(increment)?)),
+            Some((value, _)) => (value, Some(step)),
             None => (item, None),
         };
         let (start, end) = if range == "*" || (range.is_empty() && increment.is_some()) {
@@ -416,7 +424,10 @@ fn number(value: &str) -> Result<u32> {
     if value.is_empty() || !value.bytes().all(|value| value.is_ascii_digit()) {
         return Err(invalid("Cron 需要非负整数"));
     }
-    value.parse().map_err(|_| invalid("Cron 数值超出范围"))
+    value
+        .parse::<i32>()
+        .map(|n| n as u32)
+        .map_err(|_| invalid("Cron 数值超出范围"))
 }
 fn one_to_five(value: &str) -> Result<u32> {
     let value = number(value)?;
@@ -447,7 +458,7 @@ fn field_bounds(field: usize) -> (u32, u32) {
         DAY => (1, 31),
         MONTH => (1, 12),
         WEEKDAY => (1, 7),
-        _ => (0, 9999),
+        _ => (1970, max_year()),
     }
 }
 fn calendar_date(year: i32, month: u32, day: u32) -> Result<NaiveDate> {

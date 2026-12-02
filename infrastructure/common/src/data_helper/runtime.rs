@@ -70,13 +70,13 @@ pub fn data_table_to_list<T>(table: &DataTable) -> Result<Vec<T>, serde_json::Er
 where
     T: DataModel + Default,
 {
-    table.iter().map(map_to_model).collect()
+    table.map_rows(map_to_model)
 }
 
 pub fn data_table_to_list_display_name<T: DataModel + Default>(
     table: &DataTable,
 ) -> Result<Vec<T>, serde_json::Error> {
-    table.iter().map(map_to_model_display_name).collect()
+    table.map_rows(map_to_model_display_name)
 }
 
 /// 模型列表转数据表
@@ -155,10 +155,26 @@ pub fn excel_to_data_table(
         return Ok(Some(DataTable::default()));
     };
     // 以工作表第 0 行为表头，不能把 calamine 裁剪后范围的首行误当作第 0 行。
-    let Some(last_header_column) = (0..=last_column)
-        .rev()
-        .find(|&column| excel_position_has_value(&range, &formulas, (0, column)))
-    else {
+    let last_used_column = if is_have_column_name {
+        (0..=last_column)
+            .rev()
+            .find(|&column| excel_position_has_value(&range, &formulas, (0, column)))
+    } else {
+        let data_start = range.start().map_or(0, |(_, col)| col);
+        let formula_start = formulas.start().map_or(0, |(_, col)| col);
+        range
+            .used_cells()
+            .filter(|(_, _, cell)| excel_cell_has_value(cell))
+            .map(|(_, column, _)| data_start + column as u32)
+            .chain(
+                formulas
+                    .used_cells()
+                    .filter(|(_, _, formula)| !formula.trim().is_empty())
+                    .map(|(_, column, _)| formula_start + column as u32),
+            )
+            .max()
+    };
+    let Some(last_header_column) = last_used_column else {
         return Ok(Some(DataTable::default()));
     };
 
@@ -221,6 +237,7 @@ pub fn excel_to_data_table(
             item.insert(header.clone(), value);
         }
         table.push_row(item).map_err(|error| error.to_string())?;
+        table.excel_row_numbers.push(row + 1);
     }
 
     Ok(Some(table))
