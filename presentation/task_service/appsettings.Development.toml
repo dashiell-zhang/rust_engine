@@ -12,6 +12,12 @@ sqlx_logging = false
 connection = "postgres://postgres:123456@127.0.0.1:5432/webcore"
 read_connection = ""
 
+# 验证码由 Client 入队，Worker 必须读取同一份缓存。
+[cache]
+component = "redis_hash"
+connection = "redis://127.0.0.1/"
+prefix = "cache"
+
 [lock]
 component = "in_memory"
 connection = "redis://127.0.0.1/"

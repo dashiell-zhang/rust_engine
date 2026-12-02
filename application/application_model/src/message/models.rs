@@ -80,6 +80,8 @@ pub struct SendSmsDto {
     /// 模板参数；保留字典顺序、键名及可空值。
     #[schema(value_type = Object)]
     pub template_params: Option<IndexMap<String, Option<String>>>,
+    /// 仅验证码短信携带的绝对提交期限。
+    pub verify_code_expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
 }
 
 impl SendSmsDto {
@@ -101,12 +103,14 @@ impl SendSmsDto {
             phone: &'a Option<String>,
             template_code: &'a Option<String>,
             template_params: Option<Parameters<'a>>,
+            verify_code_expires_at: Option<chrono::DateTime<chrono::FixedOffset>>,
         }
         common::json_helper::object_clone_json(&Message {
             id: "1",
             sign_name: &self.sign_name,
             phone: &self.phone,
             template_code: &self.template_code,
+            verify_code_expires_at: self.verify_code_expires_at,
             template_params: self
                 .template_params
                 .as_ref()

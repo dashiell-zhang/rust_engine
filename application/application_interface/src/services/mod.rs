@@ -24,7 +24,12 @@ pub mod task_log;
 pub mod user;
 
 /// 后台入口选择的消息服务；每次执行取得新的应用服务实例。
+#[async_trait::async_trait]
 pub trait TaskServiceFactory: Send + Sync {
+    async fn can_send_sms(
+        &self,
+        sms: &application_model::message::models::SendSmsDto,
+    ) -> Result<bool, common::app_error::AppError>;
     fn message(&self) -> Box<dyn message::MessageService + '_>;
     fn sms(&self) -> Box<dyn sms::SmsService + '_>;
 }

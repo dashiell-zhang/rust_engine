@@ -165,7 +165,7 @@ impl TaskServiceRunner {
                 let name = setting.name.clone();
                 let handle = executions.spawn(async move {
                     if let Err(error) = runner.execute_queue_task(id, &name, semaphore as u32).await {
-                        if let Err(save_error) = runner.store.fail(id, &runner.worker_id).await {
+                        if let Err(save_error) = runner.store.fail(id, &runner.worker_id, false).await {
                             tracing::error!(target: "task_service.queue.update", task_id = id, %save_error, "失败状态保存失败，等待租约恢复");
                         }
                         tracing::error!(target: "task_service.queue.execution_result", task_id = id, task_name = %name, result = "failed", %error, "队列任务执行失败");
@@ -220,7 +220,7 @@ impl TaskServiceRunner {
                 .map_err(|_| "任务处理器工厂发生 panic".to_string())??;
             let result = AssertUnwindSafe(async {
                 let returned = handler
-                    .execute_with_result(QueueTaskContext {
+                    .execute_attempt(QueueTaskContext {
                         id,
                         name: name.to_owned(),
                         parameter: task.parameter.clone(),
@@ -235,11 +235,11 @@ impl TaskServiceRunner {
                     )
                     .await
                     .map_err(|error| error.to_string())?;
-                Ok::<_, String>(applied)
+                Ok::<_, crate::registry::QueueTaskError>(applied)
             })
             .catch_unwind()
             .await
-            .unwrap_or_else(|_| Err("任务处理器或完成过程发生 panic".into()));
+            .unwrap_or_else(|_| Err("任务处理器或完成过程发生 panic".to_owned().into()));
             let closed = AssertUnwindSafe(handler.close())
                 .catch_unwind()
                 .await
@@ -258,14 +258,18 @@ impl TaskServiceRunner {
             let result = AssertUnwindSafe(execution)
                 .catch_unwind()
                 .await
-                .unwrap_or_else(|_| Err("任务执行作用域发生 panic".into()));
-            if result.is_err() {
+                .unwrap_or_else(|_| Err("任务执行作用域发生 panic".to_owned().into()));
+            if let Err(error) = &result {
                 self.store
-                    .fail(id, &self.worker_id)
+                    .fail(
+                        id,
+                        &self.worker_id,
+                        matches!(error, crate::registry::QueueTaskError::Terminal(_)),
+                    )
                     .await
                     .map_err(|error| error.to_string())?;
             }
-            result
+            result.map_err(|error| error.to_string())
         };
         self.execute_with_auto_renew(execution, &lock, id, name)
             .await

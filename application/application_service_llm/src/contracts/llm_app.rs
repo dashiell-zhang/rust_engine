@@ -13,8 +13,9 @@ impl application_interface::services::llm_app::LlmAppService
     async fn get_llm_app_list(
         &self,
         params: LlmAppPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<LlmAppPageListDto, AppError> {
-        crate::llm::app_service::LlmAppService::get_llm_app_list(self, params).await
+        crate::llm::app_service::LlmAppService::get_llm_app_list(self, params, stopping).await
     }
     async fn get_llm_app(&self, llm_app_id: i64) -> Result<Option<LlmAppDto>, AppError> {
         crate::llm::app_service::LlmAppService::get_llm_app(self, llm_app_id).await

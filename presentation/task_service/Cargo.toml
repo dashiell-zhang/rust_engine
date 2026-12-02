@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+application_model = { path = "../../application/application_model" }
 serde = { version = "1.0.229", features = ["derive"] }
 file_storage_support = { path = "../file_storage_support" }
 sms = { path = "../../infrastructure/sms" }

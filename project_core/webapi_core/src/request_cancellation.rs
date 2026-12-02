@@ -89,6 +89,32 @@ impl RequestTasks {
 #[derive(Clone, Default)]
 pub struct RequestCancellation(pub CancellationToken);
 
+impl RequestCancellation {
+    pub fn closed_response() -> Response {
+        StatusCode::from_u16(499).expect("HTTP 499").into_response()
+    }
+
+    pub fn error_response(&self, error: common::app_error::AppError) -> Response {
+        if self.0.is_cancelled()
+            && matches!(error.kind(), common::app_error::AppErrorKind::Cancelled)
+        {
+            return Self::closed_response();
+        }
+        crate::error::AppError::from(error).into_response()
+    }
+
+    /// 获取文件的请求中止时释放读取任务已经取得的临时资源。
+    pub async fn until_disconnected(
+        &self,
+        action: impl Future<Output = Result<Response, crate::error::AppError>>,
+    ) -> Result<Response, crate::error::AppError> {
+        self.0
+            .run_until_cancelled(action)
+            .await
+            .unwrap_or_else(|| Ok(Self::closed_response()))
+    }
+}
+
 impl<S: Send + Sync> FromRequestParts<S> for RequestCancellation {
     type Rejection = Infallible;
 

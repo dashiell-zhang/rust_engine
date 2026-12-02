@@ -223,16 +223,13 @@ pub fn resize_image(
     if width > image.width() || height > image.height() {
         return Ok(None);
     }
-    // 两个条件按源接口顺序独立判断；第一步截断为零会影响第二步。
-    if width != 0 && height == 0 {
-        let ratio = width as f32 / image.width() as f32;
-        width = (image.width() as f32 * ratio) as i32;
-        height = (image.height() as f32 * ratio) as i32;
-    }
-    if width == 0 && height != 0 {
-        let ratio = height as f32 / image.height() as f32;
-        width = (image.width() as f32 * ratio) as i32;
-        height = (image.height() as f32 * ratio) as i32;
+    // 只指定宽或高时保留指定值，另一边按原图比例向下取整，最小为 1 像素。
+    if width > 0 && height == 0 {
+        height =
+            (i64::from(image.height()) * i64::from(width) / i64::from(image.width())).max(1) as i32;
+    } else if height > 0 && width == 0 {
+        width = (i64::from(image.width()) * i64::from(height) / i64::from(image.height())).max(1)
+            as i32;
     }
     if width <= 0 || height <= 0 {
         return Err(invalid_image_input("图片缩放尺寸必须大于 0"));

@@ -9,7 +9,8 @@ impl application_interface::services::llm_conversation::LlmConversationManageSer
     async fn get_llm_conversation_list(
         &self,
         params: LlmConversationPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<LlmConversationPageListDto, AppError> {
-        crate::llm::conversation_manage_service::LlmConversationManageService::get_llm_conversation_list(self, params).await
+        crate::llm::conversation_manage_service::LlmConversationManageService::get_llm_conversation_list(self, params, stopping).await
     }
 }

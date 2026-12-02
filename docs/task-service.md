@@ -76,7 +76,7 @@ let task_id = producer.create_single(task).await?;
 
 ## 短信任务
 
-参数类型为 `SendSmsDto`，字段为 `SignName`、`Phone`、`TemplateCode`、`TemplateParams`，区分大小写。配置选择和号码要求见[组件配置](component-configuration.md#短信与邮件)。
+参数类型为 `SendSmsDto`，字段为 `SignName`、`Phone`、`TemplateCode`、`TemplateParams` 和可选的 `VerifyCodeExpiresAt`，区分大小写。配置选择和号码要求见[组件配置](component-configuration.md#短信与邮件)。
 
 例如通知任务可以按下列结构传递一个模板参数。实际的签名和模板编号需要在所选短信平台开通。
 
@@ -85,6 +85,8 @@ let task_id = producer.create_single(task).await?;
 ```
 
 阿里云返回 `OK`、腾讯云返回恰好一个号码且状态为 `Ok` 时，任务记为成功。该状态表示平台已受理，最终送达由运营商决定。拒绝、响应无效和网络异常由队列统一按失败策略重试。超时可能发生在平台受理之后，重试有重复发送的可能。
+
+Client 与 Worker 的 `[cache]` 须使用同一 Redis 地址、数据库、格式和前缀。模板使用 `redis_hash` 和前缀 `cache`，与 NetEngine 共享验证码。验证码短信在入队时记录与验证码缓存相同的绝对到期时刻。Worker 每次提交前核对期限及缓存中的当前验证码，过期或已替换的任务直接标记为失败。普通通知短信沿用原重试策略。
 
 ## 邮件任务
 
@@ -103,7 +105,7 @@ let task_id = producer.create_single(task).await?;
 
 使用 `SendEmailDto::to_queue_json()` 生成队列参数，投递到 `MessageTask.SendEmail`。SMTP 使用 `message.smtp` 配置和 STARTTLS，默认端口 587。
 
-附件由 FileIdList 引用有效文件记录，ID 写为字符串。路径相对于宿主工作目录解析。云存储模式每次先下载附件，仅发送成功后删除本次下载文件；失败时保留。本地附件不会在发送后删除。
+附件由 FileIdList 引用有效文件记录，ID 写为字符串。路径相对于宿主工作目录解析。云附件按请求顺序下载到本次发送独占的临时目录。下载或发送成功、失败、取消后均清理该目录。本地附件不会在发送后删除。
 
 短信和邮件字段逐次解析，较早的非法重复字段不会被后值掩盖。列表支持普通数组及 `$id/$values` 包装，同次参数中的引用编号必须唯一；不提供一般对象图的共享引用或循环引用恢复。
 
@@ -128,7 +130,9 @@ let task_id = producer.create_single(task).await?;
 | `0 0 9 L * ?` | 每月最后一天九点 |
 | `0 0 9 ? * MON#2` | 每月第二个星期一九点 |
 
-数据库 Cron 留空时使用注册定义的默认值。时间按宿主本地日历计算，触发采用本地标准偏移。定时任务由每个实例独立触发，`skip_if_running` 只防止当前进程重入。
+日字段含 `W`、星期字段含 `#`、或星期名称后有跨周间隔（如 `FRI/2`）时，该字段只能写单项。普通列表和范围步长（如 `MON-FRI/2`）仍然有效。
+
+数据库 Cron 留空时使用注册定义的默认值。时间按宿主本地日历计算。夏令时拨快时跳过不存在的时刻，回拨重复的时刻只触发较晚的一次。定时任务由每个实例独立触发，`skip_if_running` 只防止当前进程重入。
 
 ## 停机
 

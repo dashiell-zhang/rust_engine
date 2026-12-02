@@ -116,6 +116,8 @@ pub struct FileLocalContentDto {
 
     /// 本地物理路径
     pub local_path: std::path::PathBuf,
+    /// 云下载目录的所有权随响应流传递。
+    pub download: Option<common::download_directory::DownloadDirectory>,
 }
 
 /// 图片读取结果；未缩放时继续使用原物理文件响应。

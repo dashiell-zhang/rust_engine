@@ -48,15 +48,14 @@ pub struct RedisLock {
 impl RedisLock {
     /// 通过连接字符串创建 Redis 锁实例
     ///
-    /// 会立即尝试建立 Redis 连接，连接失败时返回 `LockError::InternalError`
+    /// 首次使用时建立共享连接，暂时不可达时允许之后重新连接。
     ///
     /// - `connection_str`：Redis 连接字符串，格式如 `redis://127.0.0.1/`
     /// - `prefix`：Key 前缀，建议使用服务名称或实例标识，避免不同服务的锁 key 冲突
     pub async fn new(connection_str: &str, prefix: &str) -> Result<Self, LockError> {
         let client = redis::Client::open(connection_str)
             .map_err(|error| LockError::InternalError(error.to_string()))?;
-        let conn_mgr = ConnectionManager::new(client)
-            .await
+        let conn_mgr = ConnectionManager::new_lazy_with_config(client, Default::default())
             .map_err(|error| LockError::InternalError(error.to_string()))?;
 
         Ok(Self {

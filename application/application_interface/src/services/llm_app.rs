@@ -12,6 +12,7 @@ pub trait LlmAppService: Send + Sync {
     async fn get_llm_app_list(
         &self,
         params: LlmAppPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<LlmAppPageListDto, AppError>;
     async fn get_llm_app(&self, llm_app_id: i64) -> Result<Option<LlmAppDto>, AppError>;
     async fn create_llm_app(

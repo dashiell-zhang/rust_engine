@@ -52,7 +52,7 @@ pub trait QueueTaskStore: Send + Sync {
         worker: &str,
         return_value: QueueTaskReturnValue,
     ) -> Result<bool, DbErr>;
-    async fn fail(&self, id: i64, worker: &str) -> Result<(), DbErr>;
+    async fn fail(&self, id: i64, worker: &str, terminal: bool) -> Result<(), DbErr>;
 }
 
 pub struct DatabaseQueueTaskStore {
@@ -90,22 +90,31 @@ impl DatabaseQueueTaskStore {
             .await
     }
 
-    async fn release(&self, id: i64, worker: &str) -> Result<(), DbErr> {
-        let Some(task) = self.owned(id, worker).await? else {
-            return Ok(());
-        };
-        let status = if task.count >= MAX_EXECUTION_COUNT {
-            QueueTaskStatus::Failed
+    async fn release(&self, id: i64, worker: &str, terminal: bool) -> Result<(), DbErr> {
+        let status = if terminal {
+            Expr::value(QueueTaskStatus::Failed.to_value())
         } else {
-            QueueTaskStatus::Pending
+            Expr::case(
+                Column::Count.gte(MAX_EXECUTION_COUNT),
+                QueueTaskStatus::Failed.to_value(),
+            )
+            .finally(QueueTaskStatus::Pending.to_value())
+            .into()
         };
-        let mut active = task.into_active_model();
-        active.status = Set(status);
-        active.lease_expire_time = Set(None);
-        match active.update_versioned(self.db.as_ref()).await {
-            Ok(_) | Err(DbErr::RecordNotUpdated) => Ok(()),
-            Err(error) => Err(error),
-        }
+        Entity::update_many()
+            .filter(Column::Id.eq(id))
+            .filter(Column::DeleteTime.is_null())
+            .filter(Column::WorkerId.eq(worker))
+            .filter(Column::Status.eq(QueueTaskStatus::Running))
+            .filter(Column::SuccessTime.is_null())
+            .col_expr(Column::Status, status)
+            .col_expr(
+                Column::LeaseExpireTime,
+                Expr::value(Option::<DateTime<Utc>>::None),
+            )
+            .exec(self.db.as_ref())
+            .await?;
+        Ok(())
     }
 }
 
@@ -245,7 +254,7 @@ impl QueueTaskStore for DatabaseQueueTaskStore {
     }
 
     async fn release_claim(&self, id: i64, worker: &str) -> Result<(), DbErr> {
-        self.release(id, worker).await
+        self.release(id, worker, false).await
     }
 
     async fn start_execution(&self, id: i64, worker: &str) -> Result<Option<Model>, DbErr> {
@@ -342,8 +351,8 @@ impl QueueTaskStore for DatabaseQueueTaskStore {
         Ok(true)
     }
 
-    async fn fail(&self, id: i64, worker: &str) -> Result<(), DbErr> {
-        self.release(id, worker).await
+    async fn fail(&self, id: i64, worker: &str, terminal: bool) -> Result<(), DbErr> {
+        self.release(id, worker, terminal).await
     }
 }
 

@@ -20,7 +20,7 @@ const REQUEST_ATTEMPTS: usize = 4;
 const COMPLETION_TIMEOUT: Duration = Duration::from_millis(30_100);
 
 struct DownloadPart {
-    path: String,
+    path: std::path::PathBuf,
     range: String,
 }
 
@@ -48,7 +48,8 @@ impl TencentCosFileStorage {
         &self,
         object_key: &str,
         local_path: &str,
-        directory: &str,
+        directory: &Path,
+        file_name: &str,
     ) -> Result<bool, AppError> {
         let cancellation = CancellationToken::new();
         let _cancel_on_drop = cancellation.clone().drop_guard();
@@ -64,7 +65,6 @@ impl TencentCosFileStorage {
             .and_then(|value| value.trim().parse::<i64>().ok())
             .unwrap_or(0);
         drop(response);
-        let file_name = local_path.rsplit('/').next().unwrap_or_default();
         let prefix = format!(".{file_name}.cosresumable.");
         let count = if length < DIVISION_SIZE {
             1
@@ -80,7 +80,7 @@ impl TencentCosFileStorage {
                     (start + SLICE_SIZE - 1).min(length - 1)
                 };
                 DownloadPart {
-                    path: format!("{directory}{prefix}{}", index + 1),
+                    path: directory.join(format!("{prefix}{}", index + 1)),
                     // 零长度对象仍按 SDK 发送 bytes=0-，不跳过远程 GET。
                     range: if end < start {
                         format!("bytes={start}-")

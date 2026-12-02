@@ -34,12 +34,13 @@ pub async fn get_task_setting_list(
     State(app_state): State<Arc<AppState>>,
     _user_ctx: UserContext,
     PageQuery(params): PageQuery<TaskSettingPageRequest>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
     let service = app_state.services().task_center()?;
 
-    match service.get_task_setting_list(params).await {
+    match service.get_task_setting_list(params, &stopping.0).await {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }
 
@@ -94,12 +95,13 @@ pub async fn update_task_setting(
 pub async fn get_args_schedule_task_name_list(
     State(app_state): State<Arc<AppState>>,
     _user_ctx: UserContext,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
     let service = app_state.services().task_center()?;
 
-    match service.get_args_schedule_task_name_list().await {
+    match service.get_args_schedule_task_name_list(&stopping.0).await {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }
 
@@ -152,12 +154,13 @@ pub async fn get_queue_task_list(
     State(app_state): State<Arc<AppState>>,
     _user_ctx: UserContext,
     PageQuery(params): PageQuery<QueueTaskPageRequest>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
     let service = app_state.services().task_center()?;
 
-    match service.get_queue_task_list(params).await {
+    match service.get_queue_task_list(params, &stopping.0).await {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }
 

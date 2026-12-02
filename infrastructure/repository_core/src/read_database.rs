@@ -26,6 +26,14 @@ impl ReadDatabaseConnection {
         sea_orm::Database::connect(options).await.map(Self::new)
     }
 
+    pub async fn read_with_cancellation<T>(
+        &self,
+        stopping: &cancellation::CancellationToken,
+        read: impl AsyncFnOnce(&sea_orm::DatabaseTransaction) -> Result<T, common::app_error::AppError>,
+    ) -> Result<T, common::app_error::AppError> {
+        crate::postgres_operation::read_with_cancellation(&self.connection, stopping, read).await
+    }
+
     /// 创建数据库只读连接
     pub fn new(connection: DatabaseConnection) -> Self {
         Self { connection }

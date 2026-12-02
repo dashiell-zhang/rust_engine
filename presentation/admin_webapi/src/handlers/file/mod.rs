@@ -235,13 +235,18 @@ pub async fn get_file(
     State(app_state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<GetFileQuery>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
-    let file = app_state
-        .services()
-        .file()?
-        .get_file_local_content(query.file_id, true)
-        .await?;
-    webapi_core::file_response::physical_file(file, &headers, false).await
+    stopping
+        .until_disconnected(async {
+            let file = app_state
+                .services()
+                .file()?
+                .get_file_local_content(query.file_id, true)
+                .await?;
+            webapi_core::file_response::physical_file(file, &headers, false).await
+        })
+        .await
 }
 
 /// 获取图片原文件或指定尺寸的 PNG
@@ -264,17 +269,24 @@ pub async fn get_image(
     State(app_state): State<Arc<AppState>>,
     headers: HeaderMap,
     Query(query): Query<GetImageQuery>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
-    let result = app_state
-        .services()
-        .file()?
-        .get_image_content(query.file_id, query.width, query.height)
-        .await?;
-    webapi_core::file_response::content_type(&result.file.path, true)?;
-    match result.resized_png {
-        Some(bytes) => Ok(webapi_core::file_response::png(bytes)),
-        None => webapi_core::file_response::physical_file(result.file, &headers, true).await,
-    }
+    stopping
+        .until_disconnected(async {
+            let result = app_state
+                .services()
+                .file()?
+                .get_image_content(query.file_id, query.width, query.height)
+                .await?;
+            webapi_core::file_response::content_type(&result.file.path, true)?;
+            match result.resized_png {
+                Some(bytes) => Ok(webapi_core::file_response::png(bytes)),
+                None => {
+                    webapi_core::file_response::physical_file(result.file, &headers, true).await
+                }
+            }
+        })
+        .await
 }
 
 /// 删除文件

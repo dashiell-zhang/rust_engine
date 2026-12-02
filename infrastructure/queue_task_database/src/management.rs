@@ -65,46 +65,50 @@ impl<'a> QueueTaskManagement<'a> {
     pub async fn query_tasks(
         &self,
         request: QueueTaskQuery,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<TaskPage<queue_task::Model>> {
-        validate_page(request.skip, request.take)?;
-        let mut query = queue_task::Entity::find_active();
-        if let Some(success) = request.is_success {
-            query = query.filter(if success {
-                queue_task::Column::SuccessTime.is_not_null()
-            } else {
-                queue_task::Column::SuccessTime.is_null()
-            });
-        }
-        if let Some(start) = request.start {
-            query = query.filter(queue_task::Column::CreateTime.gte(start.to_utc()));
-        }
-        if let Some(end) = request.end {
-            query = query.filter(queue_task::Column::CreateTime.lte(end.to_utc()));
-        }
-        if let Some(keyword) = request
-            .parameter_keyword
-            .filter(|value| !value.trim().is_empty())
-        {
-            // Contains 按原文查询；不能把用户输入的 %、_ 或反斜线解释为 SQL 通配符。
-            let pattern = repository_core::extensions::contains_pattern(&keyword);
-            query = query.filter(Expr::col(queue_task::Column::Parameter).like(pattern));
-        }
-        let total = query.clone().count(self.db).await.map_err(database_error)?;
-        let total = repository_core::pagination::count_i32(total).map_err(database_error)?;
-        if request.skip >= total {
-            return Ok(TaskPage {
-                total,
-                list: Vec::new(),
-            });
-        }
-        let list = query
-            .order_by_desc(queue_task::Column::Id)
-            .offset(request.skip as u64)
-            .limit(request.take as u64)
-            .all(self.db)
-            .await
-            .map_err(database_error)?;
-        Ok(TaskPage { total, list })
+        repository_core::postgres_operation::read_with_cancellation(self.db, stopping, async |tx| {
+            validate_page(request.skip, request.take)?;
+            let mut query = queue_task::Entity::find_active();
+            if let Some(success) = request.is_success {
+                query = query.filter(if success {
+                    queue_task::Column::SuccessTime.is_not_null()
+                } else {
+                    queue_task::Column::SuccessTime.is_null()
+                });
+            }
+            if let Some(start) = request.start {
+                query = query.filter(queue_task::Column::CreateTime.gte(start.to_utc()));
+            }
+            if let Some(end) = request.end {
+                query = query.filter(queue_task::Column::CreateTime.lte(end.to_utc()));
+            }
+            if let Some(keyword) = request
+                .parameter_keyword
+                .filter(|value| !value.trim().is_empty())
+            {
+                // Contains 按原文查询；不能把用户输入的 %、_ 或反斜线解释为 SQL 通配符。
+                let pattern = repository_core::extensions::contains_pattern(&keyword);
+                query = query.filter(Expr::col(queue_task::Column::Parameter).like(pattern));
+            }
+            let total = query.clone().count(tx).await.map_err(database_error)?;
+            let total = repository_core::pagination::count_i32(total).map_err(database_error)?;
+            if request.skip >= total {
+                return Ok(TaskPage {
+                    total,
+                    list: Vec::new(),
+                });
+            }
+            let list = query
+                .order_by_desc(queue_task::Column::Id)
+                .offset(request.skip as u64)
+                .limit(request.take as u64)
+                .all(tx)
+                .await
+                .map_err(database_error)?;
+            Ok(TaskPage { total, list })
+        })
+        .await
     }
 
     pub async fn query_settings(
@@ -112,42 +116,52 @@ impl<'a> QueueTaskManagement<'a> {
         skip: i32,
         take: i32,
         category: Option<&str>,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<TaskPage<task_setting::Model>> {
-        validate_page(skip, take)?;
-        let mut query = task_setting::Entity::find_active();
-        if let Some(category) = category.filter(|value| !value.trim().is_empty()) {
-            query = query.filter(task_setting::Column::Category.eq(category));
-        }
-        let total = query.clone().count(self.db).await.map_err(database_error)?;
-        let total = repository_core::pagination::count_i32(total).map_err(database_error)?;
-        if skip >= total {
-            return Ok(TaskPage {
-                total,
-                list: Vec::new(),
-            });
-        }
-        let list = query
-            .order_by_desc(task_setting::Column::Id)
-            .offset(skip as u64)
-            .limit(take as u64)
-            .all(self.db)
-            .await
-            .map_err(database_error)?;
-        Ok(TaskPage { total, list })
+        repository_core::postgres_operation::read_with_cancellation(self.db, stopping, async |tx| {
+            validate_page(skip, take)?;
+            let mut query = task_setting::Entity::find_active();
+            if let Some(category) = category.filter(|value| !value.trim().is_empty()) {
+                query = query.filter(task_setting::Column::Category.eq(category));
+            }
+            let total = query.clone().count(tx).await.map_err(database_error)?;
+            let total = repository_core::pagination::count_i32(total).map_err(database_error)?;
+            if skip >= total {
+                return Ok(TaskPage {
+                    total,
+                    list: Vec::new(),
+                });
+            }
+            let list = query
+                .order_by_desc(task_setting::Column::Id)
+                .offset(skip as u64)
+                .limit(take as u64)
+                .all(tx)
+                .await
+                .map_err(database_error)?;
+            Ok(TaskPage { total, list })
+        })
+        .await
     }
 
-    pub async fn args_schedule_names(&self) -> Result<Vec<String>> {
-        task_setting::Entity::find_active()
-            .filter(task_setting::Column::Category.eq("ScheduleTask"))
-            .filter(task_setting::Column::Parameter.eq(ARGS_DEFAULT_PARAMETER))
-            .select_only()
-            .column(task_setting::Column::Name)
-            .distinct()
-            .order_by_asc(task_setting::Column::Name)
-            .into_tuple::<String>()
-            .all(self.db)
-            .await
-            .map_err(database_error)
+    pub async fn args_schedule_names(
+        &self,
+        stopping: &common::cancellation::CancellationToken,
+    ) -> Result<Vec<String>> {
+        repository_core::postgres_operation::read_with_cancellation(self.db, stopping, async |tx| {
+            task_setting::Entity::find_active()
+                .filter(task_setting::Column::Category.eq("ScheduleTask"))
+                .filter(task_setting::Column::Parameter.eq(ARGS_DEFAULT_PARAMETER))
+                .select_only()
+                .column(task_setting::Column::Name)
+                .distinct()
+                .order_by_asc(task_setting::Column::Name)
+                .into_tuple::<String>()
+                .all(tx)
+                .await
+                .map_err(database_error)
+        })
+        .await
     }
 
     /// 在行锁内判断成功状态和执行租约，避免重试按钮与正在执行的 Worker 竞争。
@@ -363,7 +377,8 @@ fn normalize_cron(cron: Option<String>) -> Result<Option<String>> {
         return Ok(None);
     };
     let cron = cron.trim();
-    cron_helper::validate(cron).map_err(|_| AppError::bad_request("Cron 表达式无效"))?;
+    cron_helper::validate(cron)
+        .map_err(|error| AppError::bad_request(format!("Cron 表达式“{cron}”无效: {error}")))?;
     Ok(Some(cron.to_owned()))
 }
 fn database_error(error: DbErr) -> AppError {

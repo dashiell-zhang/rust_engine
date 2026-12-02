@@ -169,7 +169,18 @@ pub async fn cache_data_middleware(
     let Some(key) = key else {
         return next.run(request).await;
     };
-    let guard = match acquire_cache_guard(&state, &key).await {
+    let stopping = request
+        .extensions()
+        .get::<crate::request_cancellation::RequestCancellation>()
+        .cloned()
+        .unwrap_or_default()
+        .0;
+    let acquired = tokio::select! {
+        biased;
+        _ = stopping.cancelled() => return crate::request_cancellation::RequestCancellation::closed_response(),
+        result = acquire_cache_guard(&state, &key) => result,
+    };
+    let guard = match acquired {
         CacheAcquireResult::Hit(response) => return response,
         CacheAcquireResult::Locked(guard) => Some(guard),
         CacheAcquireResult::Bypass => None,
@@ -195,17 +206,19 @@ pub async fn cache_data_middleware(
                 })
                 .ok()
             });
-        if let Some(payload) = payload
-            && let Err(error) = state
-                .cache
-                .set_bytes(
-                    &key,
-                    payload,
-                    CacheEntryOptions::relative(Duration::from_secs(state.options.ttl_seconds)),
-                )
-                .await
-        {
-            warn!(target: "webapi.cache_data", cache_key = %key, %error, "写入响应缓存失败");
+        if let Some(payload) = payload {
+            let write = state.cache.set_bytes(
+                &key,
+                payload,
+                CacheEntryOptions::relative(Duration::from_secs(state.options.ttl_seconds)),
+            );
+            tokio::select! {
+                biased;
+                _ = stopping.cancelled() => return crate::request_cancellation::RequestCancellation::closed_response(),
+                result = write => if let Err(error) = result {
+                    warn!(target: "webapi.cache_data", cache_key = %key, %error, "写入响应缓存失败");
+                }
+            }
         }
     }
     if let Some(guard) = guard {
@@ -214,24 +227,27 @@ pub async fn cache_data_middleware(
     response
 }
 
+async fn read_cached(state: &CacheDataState, key: &str) -> Result<Option<Response>, ()> {
+    let payload = state.cache.get_bytes(key).await.map_err(|error| {
+        warn!(target: "webapi.cache_data", cache_key = %key, %error, "读取响应缓存失败，已回源");
+    })?;
+    let Some(payload) = payload else {
+        return Ok(None);
+    };
+    let response = serde_json::from_slice::<CachedResponse>(&payload)
+        .ok()
+        .and_then(CachedResponse::into_response);
+    response.map(Some).ok_or_else(|| {
+        warn!(target: "webapi.cache_data", cache_key = %key, "响应缓存内容无效，已回源");
+    })
+}
+
 async fn acquire_cache_guard(state: &CacheDataState, key: &str) -> CacheAcquireResult {
     loop {
-        match state.cache.get_bytes(key).await {
-            Ok(Some(payload)) => match serde_json::from_slice::<CachedResponse>(&payload)
-                .ok()
-                .and_then(CachedResponse::into_response)
-            {
-                Some(response) => return CacheAcquireResult::Hit(response),
-                None => {
-                    warn!(target: "webapi.cache_data", cache_key = %key, "响应缓存内容无效，已回源");
-                    return CacheAcquireResult::Bypass;
-                }
-            },
+        match read_cached(state, key).await {
+            Ok(Some(response)) => return CacheAcquireResult::Hit(response),
             Ok(None) => {}
-            Err(error) => {
-                warn!(target: "webapi.cache_data", cache_key = %key, %error, "读取响应缓存失败，已回源");
-                return CacheAcquireResult::Bypass;
-            }
+            Err(()) => return CacheAcquireResult::Bypass,
         }
         match state
             .distributed_lock
@@ -239,15 +255,17 @@ async fn acquire_cache_guard(state: &CacheDataState, key: &str) -> CacheAcquireR
             .await
         {
             Ok(Some(guard)) => {
-                if let Ok(Some(payload)) = state.cache.get_bytes(key).await
-                    && let Some(response) = serde_json::from_slice::<CachedResponse>(&payload)
-                        .ok()
-                        .and_then(CachedResponse::into_response)
-                {
-                    guard.release().await;
-                    return CacheAcquireResult::Hit(response);
-                }
-                return CacheAcquireResult::Locked(guard);
+                return match read_cached(state, key).await {
+                    Ok(None) => CacheAcquireResult::Locked(guard),
+                    Ok(Some(response)) => {
+                        guard.release().await;
+                        CacheAcquireResult::Hit(response)
+                    }
+                    Err(()) => {
+                        guard.release().await;
+                        CacheAcquireResult::Bypass
+                    }
+                };
             }
             Ok(None) => tokio::time::sleep(Duration::from_millis(CACHE_LOCK_RETRY_MILLIS)).await,
             Err(error) => {

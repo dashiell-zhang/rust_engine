@@ -31,11 +31,12 @@ pub async fn get_log_list(
     State(app_state): State<Arc<AppState>>,
     _user_ctx: UserContext,
     PageQuery(params): PageQuery<LogPageRequest>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
     let service = app_state.services().log_manage()?;
 
-    match service.get_log_list(params).await {
+    match service.get_log_list(params, &stopping.0).await {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }

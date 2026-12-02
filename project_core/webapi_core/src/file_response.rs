@@ -72,7 +72,14 @@ pub async fn physical_file(
         _ => StatusCode::OK,
     };
     let body = if status == StatusCode::OK {
-        Body::from_stream(ReaderStream::new(stream))
+        let chunks = futures_util::stream::unfold(
+            (ReaderStream::new(stream), file.download),
+            |(mut stream, owner)| async move {
+                use futures_util::StreamExt;
+                stream.next().await.map(|chunk| (chunk, (stream, owner)))
+            },
+        );
+        Body::from_stream(chunks)
     } else {
         Body::empty()
     };

@@ -90,25 +90,7 @@ impl PostgresOperation {
         let Some((pid, started, marker)) = &self.identity else {
             return Ok(());
         };
-        // 独立控制连接避免业务池已满时取消本身也排队。沿用原连接的 TLS 和认证配置。
-        let mut control = PgConnection::connect_with(&self.pool.connect_options())
-            .await
-            .map_err(|_| "数据库取消连接失败".to_string())?;
-        // SQLx 没有公开 CancelRequest。仅终止本操作保留的连接，以同时丢弃尚未发送完的命令。
-        // PID、后端启动时间和事务内随机标记共同确认身份，不按 Scope 或用户名批量取消。
-        let result = sqlx::query_scalar::<_, bool>(
-            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = $1 AND backend_start = $2 AND application_name = $3",
-        )
-        .bind(pid)
-        .bind(started)
-        .bind(marker)
-        .fetch_optional(&mut control)
-        .await;
-        let _ = control.close().await;
-        match result {
-            Ok(Some(false)) | Err(_) => Err("数据库服务器端取消失败".into()),
-            Ok(_) => Ok(()),
-        }
+        cancel_owned_backend(&self.pool, *pid, *started, marker).await
     }
 
     pub async fn commit(mut self) -> Result<(), String> {
@@ -128,4 +110,66 @@ impl Drop for PostgresOperation {
             self.connection.close_on_drop();
         }
     }
+}
+
+async fn cancel_owned_backend(
+    pool: &PgPool,
+    pid: i32,
+    started: chrono::DateTime<chrono::Utc>,
+    marker: &str,
+) -> Result<(), String> {
+    // 独立控制连接避免业务池已满时取消本身也排队。沿用原连接的 TLS 和认证配置。
+    let mut control = PgConnection::connect_with(&pool.connect_options())
+        .await
+        .map_err(|_| "数据库取消连接失败".to_string())?;
+    // SQLx 没有公开 CancelRequest。仅终止本操作保留的连接，以同时丢弃尚未发送完的命令。
+    // PID、后端启动时间和事务内随机标记共同确认身份，不按 Scope 或用户名批量取消。
+    let result = sqlx::query_scalar::<_, bool>(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity WHERE pid = $1 AND backend_start = $2 AND application_name = $3",
+        )
+        .bind(pid)
+        .bind(started)
+        .bind(marker)
+        .fetch_optional(&mut control)
+        .await;
+    let _ = control.close().await;
+    match result {
+        Ok(Some(false)) | Err(_) => Err("数据库服务器端取消失败".into()),
+        Ok(_) => Ok(()),
+    }
+}
+
+/// 让 SeaORM 既有查询共用一个只读事务；断连只中止仍归这次请求使用的后端。
+pub async fn read_with_cancellation<T>(
+    db: &sea_orm::DatabaseConnection,
+    stopping: &CancellationToken,
+    read: impl AsyncFnOnce(&sea_orm::DatabaseTransaction) -> Result<T, common::app_error::AppError>,
+) -> Result<T, common::app_error::AppError> {
+    use common::app_error::AppError;
+    use sea_orm::{AccessMode, ConnectionTrait, DbBackend, Statement, TransactionTrait};
+    let error = |e: sea_orm::DbErr| AppError::internal(e.to_string());
+    let tx = tokio::select! {
+        biased;
+        _ = stopping.cancelled() => return Err(AppError::cancelled()),
+        result = db.begin_with_config(None, Some(AccessMode::ReadOnly)) => result.map_err(error)?,
+    };
+    let marker = format!("database-operation:{}", Uuid::new_v4());
+    let row = tx.query_one_raw(Statement::from_sql_and_values(DbBackend::Postgres,
+        "SELECT pid, backend_start, set_config('application_name', $1, true) FROM pg_stat_activity WHERE pid = pg_backend_pid()",
+        [marker.clone().into()])).await.map_err(error)?.ok_or_else(|| AppError::internal("无法标识查询连接"))?;
+    let pid = row.try_get("", "pid").map_err(error)?;
+    let started = row.try_get("", "backend_start").map_err(error)?;
+    let value = tokio::select! {
+        biased;
+        _ = stopping.cancelled() => {
+            let cancel = cancel_owned_backend(db.get_postgres_connection_pool(), pid, started, &marker);
+            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(10), cancel).await, Ok(Ok(()))) {
+                eprintln!("数据库服务器端取消失败或超时");
+            }
+            return Err(AppError::cancelled());
+        }
+        result = read(&tx) => result?,
+    };
+    tx.commit().await.map_err(error)?;
+    Ok(value)
 }

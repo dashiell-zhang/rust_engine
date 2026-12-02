@@ -59,6 +59,27 @@ impl LogQueryService {
     }
 
     pub async fn query(&self, request: LogQueryRequest) -> Result<LogQueryResult, DbErr> {
+        Self::query_on(self.connection(), request).await
+    }
+
+    pub async fn query_with_cancellation(
+        &self,
+        request: LogQueryRequest,
+        stopping: &common::cancellation::CancellationToken,
+    ) -> Result<LogQueryResult, common::app_error::AppError> {
+        self.connection
+            .read_with_cancellation(stopping, async |db| {
+                Self::query_on(db, request)
+                    .await
+                    .map_err(|error| common::app_error::AppError::internal(error.to_string()))
+            })
+            .await
+    }
+
+    async fn query_on(
+        db: &impl sea_orm::ConnectionTrait,
+        request: LogQueryRequest,
+    ) -> Result<LogQueryResult, DbErr> {
         if request.skip < 0 {
             return Err(DbErr::Custom("日志分页偏移不能为负数".into()));
         }
@@ -93,8 +114,7 @@ impl LogQueryService {
         if let Some(time) = request.end_time {
             query = query.filter(log::Column::CreateTime.lte(time.to_utc()));
         }
-        let total =
-            repository_core::pagination::count_i32(query.clone().count(self.connection()).await?)?;
+        let total = repository_core::pagination::count_i32(query.clone().count(db).await?)?;
         let list = if request.skip >= total {
             Vec::new()
         } else {
@@ -113,7 +133,7 @@ impl LogQueryService {
                 .offset(request.skip as u64)
                 .limit(request.take as u64)
                 .into_model::<LogQueryItem>()
-                .all(self.connection())
+                .all(db)
                 .await?
         };
         Ok(LogQueryResult { total, list })

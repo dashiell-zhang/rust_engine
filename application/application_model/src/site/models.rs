@@ -59,72 +59,50 @@ pub struct ServerInfoDto {
 #[json(type_name = "Application.Model.Site.Site.SiteDto")]
 pub struct EditSiteDto {
     /// 站点地址
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub web_url: Option<String>,
 
     /// 管理员名称
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub manager_name: Option<String>,
 
     /// 管理员地址
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub manager_address: Option<String>,
 
     /// 管理员电话
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub manager_phone: Option<String>,
 
     /// 管理员邮箱
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub manager_email: Option<String>,
 
     /// 备案号
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub record_number: Option<String>,
 
     /// SEO 标题
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub seo_title: Option<String>,
 
     /// SEO 关键字
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub seo_keywords: Option<String>,
 
     /// SEO 描述
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub seo_description: Option<String>,
 
     /// 页脚代码
-    #[serde(
-        default,
-        deserialize_with = "common::json_helper::deserialize_optional_json_scalar"
-    )]
+    #[serde(default, deserialize_with = "deserialize_site_value")]
     pub foot_code: Option<String>,
+}
+
+/// 显式空串用于清除站点配置；纯空白和 null 沿用宿主的缺省语义。
+fn deserialize_site_value<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<String>::deserialize(input)?;
+    Ok(value.filter(|s| s.is_empty() || !s.trim().is_empty()))
 }

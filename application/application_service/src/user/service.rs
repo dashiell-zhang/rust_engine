@@ -526,14 +526,24 @@ impl<'a> UserService<'a> {
             }
             Some(value) => hash_password_pbkdf2_sha256(value, &target_id.to_string()),
         };
-        // 源仓储仅保存实际改变的实体；仅调整角色时不刷新用户版本。
+        // 先取旧角色关系 再按差异执行保留 删除 新增
+        let existing_roles = user_role::Entity::find()
+            .filter(user_role::Column::UserId.eq(target_id))
+            .not_deleted(user_role::Column::DeleteTime)
+            .all(&tx)
+            .await
+            .map_err(to_app_error)?;
+        let roles_changed = existing_roles.len() != new_role_ids.len()
+            || existing_roles
+                .iter()
+                .any(|role| !new_role_ids.contains(&role.role_id));
         let user_changed = user_model.name != dto.name
             || user_model.user_name != dto.user_name
             || user_model.phone != phone
             || user_model.email != dto.email
             || user_model.password != password
             || user_model.update_user_id != Some(current_user.user_id);
-        if user_changed {
+        if user_changed || roles_changed {
             let mut active = user_model.into_active_model();
             active.name = Set(dto.name);
             active.user_name = Set(dto.user_name);
@@ -546,14 +556,6 @@ impl<'a> UserService<'a> {
                 .await
                 .map_err(repository_core::versioned::write_error)?;
         }
-
-        // 先取旧角色关系 再按差异执行保留 删除 新增
-        let existing_roles = user_role::Entity::find()
-            .filter(user_role::Column::UserId.eq(target_id))
-            .not_deleted(user_role::Column::DeleteTime)
-            .all(&tx)
-            .await
-            .map_err(to_app_error)?;
 
         for existing in &existing_roles {
             if let Some(index) = new_role_ids.iter().position(|id| *id == existing.role_id) {

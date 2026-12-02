@@ -250,12 +250,11 @@ impl AppFileStorage for AliyunOssFileStorage {
         unreachable!("下载次数固定大于零，末次失败直接返回")
     }
 
-    /// 保留源组件对删除响应 200 的判断，不把 204 改为 true。
     async fn file_delete(&self, remote_path: &str) -> Result<bool, AppError> {
         let response = self
             .execute_request(Method::DELETE, remote_path, BTreeMap::new(), None)
             .await?;
-        Ok(response.status == StatusCode::OK)
+        Ok(response.status == StatusCode::NO_CONTENT)
     }
 
     /// 生成 OSS V4 临时地址，再按源组件替换为配置中的访问前缀。

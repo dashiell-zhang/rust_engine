@@ -206,10 +206,34 @@ impl SendSmsQueueTask {
 impl QueueTaskHandler for SendSmsQueueTask {
     /// 执行短信发送队列任务
     async fn execute(&self, context: QueueTaskContext) -> Result<(), String> {
+        self.execute_attempt(context)
+            .await
+            .map(|_| ())
+            .map_err(|error| error.to_string())
+    }
+
+    async fn execute_attempt(
+        &self,
+        context: QueueTaskContext,
+    ) -> Result<
+        task_service_core::task_handler::QueueTaskResult,
+        task_service_core::registry::QueueTaskError,
+    > {
         let message = context
-            .deserialize_parameter::<Option<_>>()
+            .deserialize_parameter::<Option<application_model::message::models::SendSmsDto>>()
             .map_err(|_| "短信发送任务参数格式无效".to_string())?
             .ok_or_else(|| "短信发送任务参数为空".to_string())?;
+        if message.verify_code_expires_at.is_some()
+            && !self
+                .services
+                .can_send_sms(&message)
+                .await
+                .map_err(|error| error.to_string())?
+        {
+            return Err(task_service_core::registry::QueueTaskError::Terminal(
+                "短信验证码已失效，已停止发送".into(),
+            ));
+        }
         let service = self.services.sms();
         service
             .send_sms(message)
@@ -222,7 +246,7 @@ impl QueueTaskHandler for SendSmsQueueTask {
             "短信发送队列任务执行完成"
         );
 
-        Ok(())
+        Ok(task_service_core::task_handler::QueueTaskResult::none())
     }
 }
 
@@ -443,7 +467,14 @@ mod tests {
     use application_interface::services::{message::MessageService, sms::SmsService};
 
     struct UnusedServices;
+    #[async_trait]
     impl TaskServiceFactory for UnusedServices {
+        async fn can_send_sms(
+            &self,
+            _: &application_model::message::models::SendSmsDto,
+        ) -> Result<bool, common::app_error::AppError> {
+            unreachable!()
+        }
         fn message(&self) -> Box<dyn MessageService + '_> {
             unreachable!()
         }

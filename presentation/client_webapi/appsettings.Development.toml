@@ -63,9 +63,9 @@ bucket_name = ""
 endpoint = ""
 
 [cache]
-component = "in_memory"
+component = "redis_hash"
 connection = "redis://127.0.0.1/"
-prefix = "client_webapi"
+prefix = "cache"
 
 
 [rate_limit]

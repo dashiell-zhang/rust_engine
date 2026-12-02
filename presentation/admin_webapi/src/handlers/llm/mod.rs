@@ -184,13 +184,14 @@ pub async fn get_llm_app_list(
     State(app_state): State<Arc<AppState>>,
     _user_ctx: UserContext,
     PageQuery(params): PageQuery<LlmAppPageRequest>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
     let adapter = AdminLlmApplicationAdapter::new(app_state.as_ref());
     let service = adapter.llm_app()?;
 
-    match service.get_llm_app_list(params).await {
+    match service.get_llm_app_list(params, &stopping.0).await {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }
 
@@ -346,12 +347,13 @@ pub async fn get_llm_conversation_list(
     State(app_state): State<Arc<AppState>>,
     _user_ctx: UserContext,
     PageQuery(params): PageQuery<LlmConversationPageRequest>,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
 ) -> Result<Response, AppError> {
     let adapter = AdminLlmApplicationAdapter::new(app_state.as_ref());
     let service = adapter.llm_conversation_manage()?;
 
-    match service.get_llm_conversation_list(params).await {
+    match service.get_llm_conversation_list(params, &stopping.0).await {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }

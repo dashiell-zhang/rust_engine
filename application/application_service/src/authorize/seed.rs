@@ -4,8 +4,10 @@ use chrono::Utc;
 use common::{app_error::AppError, crypto_helper::hash_password_pbkdf2_sha256};
 use repository::{function, function_authorize, function_route, role, user, user_role};
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::sea_query::ExprTrait;
 use sea_orm::{
-    ColumnTrait, DatabaseTransaction, DbErr, IntoActiveModel, PaginatorTrait, QueryFilter, Set,
+    ColumnTrait, DatabaseTransaction, DbErr, IntoActiveModel, PaginatorTrait, QueryFilter,
+    QueryOrder, Set,
 };
 use std::collections::HashMap;
 
@@ -191,15 +193,18 @@ impl AuthorizeService<'_> {
         for model in function_route::Entity::find_with_deleted()
             .filter(function_route::Column::Module.is_in(modules))
             .filter(function_route::Column::Route.is_in(routes))
+            .order_by_desc(
+                sea_orm::sea_query::Expr::col(function_route::Column::DeleteTime).is_null(),
+            )
+            .order_by_desc(function_route::Column::Id)
             .all(tx)
             .await?
         {
-            if route_map
-                .insert((model.module.clone(), model.route.clone()), model)
-                .is_some()
-            {
+            let key = (model.module.clone(), model.route.clone());
+            if model.delete_time.is_none() && route_map.contains_key(&key) {
                 return Err(DbErr::Custom("初始化路由在数据库中重复".into()));
             }
+            route_map.entry(key).or_insert(model);
         }
         for item in &seed.function_routes {
             let key = (item.module.clone(), item.route.clone());
@@ -229,6 +234,8 @@ impl AuthorizeService<'_> {
         let existing = user_role::Entity::find_with_deleted()
             .filter(user_role::Column::UserId.eq(user_id))
             .filter(user_role::Column::RoleId.eq(role_id))
+            .order_by_desc(sea_orm::sea_query::Expr::col(user_role::Column::DeleteTime).is_null())
+            .order_by_desc(user_role::Column::Id)
             .one(tx)
             .await?;
         if let Some(model) = existing {
@@ -265,12 +272,17 @@ impl AuthorizeService<'_> {
         for model in function_authorize::Entity::find_with_deleted()
             .filter(function_authorize::Column::RoleId.eq(role_id))
             .filter(function_authorize::Column::UserId.is_null())
+            .order_by_desc(
+                sea_orm::sea_query::Expr::col(function_authorize::Column::DeleteTime).is_null(),
+            )
+            .order_by_desc(function_authorize::Column::Id)
             .all(tx)
             .await?
         {
-            if grants.insert(model.function_id, model).is_some() {
+            if model.delete_time.is_none() && grants.contains_key(&model.function_id) {
                 return Err(DbErr::Custom("管理员功能授权在数据库中重复".into()));
             }
+            grants.entry(model.function_id).or_insert(model);
         }
         // 包括文件之外已有的有效功能；不删除失效功能留下的历史授权。
         for function in function::Entity::find()

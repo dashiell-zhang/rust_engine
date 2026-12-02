@@ -1,6 +1,6 @@
 //! 任务配置和调度共用的 Quartz 风格 Cron：秒 分 时 日 月 星期 [年]。
 use chrono::{
-    DateTime, Datelike, Duration, FixedOffset, Local, NaiveDate, NaiveDateTime, TimeZone, Timelike,
+    DateTime, Datelike, Duration, Local, LocalResult, NaiveDate, NaiveDateTime, TimeZone, Timelike,
     Utc,
 };
 use std::{collections::BTreeSet, fmt, str::FromStr, sync::OnceLock};
@@ -90,6 +90,16 @@ impl FromStr for CronExpression {
             return Err(invalid("Cron 表达式必须包含 6 或 7 个字段"));
         }
         for (field, value) in fields.iter().enumerate() {
+            if value.contains(',') && field == DAY && value.contains('W') {
+                return Err(invalid(format!(
+                    "Cron 表达式“{expression}”的日字段含 W 时不能使用逗号列表"
+                )));
+            }
+            if value.contains(',') && field == WEEKDAY && value.contains('#') {
+                return Err(invalid(format!(
+                    "Cron 表达式“{expression}”的星期字段含 # 时不能使用逗号列表"
+                )));
+            }
             if (field == DAY || field == WEEKDAY) && value.contains('L') && value.contains(',') {
                 return Err(invalid("L 和 LW 不能与其他日期混用"));
             }
@@ -98,6 +108,11 @@ impl FromStr for CronExpression {
             }
             for item in value.split(',') {
                 result.parse_item(item, field)?;
+                if field == WEEKDAY && value.contains(',') && result.every_nth_week > 1 {
+                    return Err(invalid(format!(
+                        "Cron 表达式“{expression}”的星期项“{item}”指定了跨周间隔，不能使用逗号列表"
+                    )));
+                }
             }
         }
         if fields.len() == 6 {
@@ -169,6 +184,12 @@ impl CronExpression {
             if let Some(end) = suffix.strip_prefix('-') {
                 let end = named_value(end.get(..3).ok_or_else(|| invalid("范围终点无效"))?, field)?;
                 return self.add(start, Some(end), step, field);
+            }
+            if field == MONTH && suffix.starts_with('/') {
+                if step > 12 {
+                    return Err(invalid("Cron 步长超出字段范围"));
+                }
+                return self.add(start, None, step, field);
             }
             if field == WEEKDAY && !suffix.is_empty() {
                 if let Some(nth) = suffix.strip_prefix('#') {
@@ -270,7 +291,7 @@ impl CronExpression {
     }
 
     /// 严格从给定时间后一秒开始搜索；毫秒不参与 Cron。
-    /// 初始日历取宿主本地时间，最终使用本地标准偏移，与 NetEngine BaseUtcOffset 一致。
+    /// 按宿主本地日历调度，跳过不存在的时刻；回拨期间只触发较晚的一次。
     pub fn next_after(&self, after: DateTime<Utc>) -> Result<Option<DateTime<Utc>>> {
         let next = after
             .checked_add_signed(Duration::seconds(1))
@@ -280,6 +301,16 @@ impl CronExpression {
             .naive_local()
             .with_nanosecond(0)
             .ok_or_else(|| invalid("时间超出范围"))?;
+        if let LocalResult::Ambiguous(a, b) = Local.from_local_datetime(&date)
+            && a.min(b).timestamp() == next.timestamp()
+        {
+            date = add_duration(
+                outside_transition(date, -1, |d| {
+                    matches!(Local.from_local_datetime(d), LocalResult::Ambiguous(..))
+                })?,
+                Duration::seconds(1),
+            )?;
+        }
         loop {
             if date.year() > max_year() as i32 || date.year() > 9999 {
                 return Ok(None);
@@ -335,11 +366,14 @@ impl CronExpression {
                 date = midnight(calendar_date(year as i32, 1, 1)?)?;
                 continue;
             }
-            return standard_offset()?
-                .from_local_datetime(&date)
-                .single()
-                .map(|date| Some(date.with_timezone(&Utc)))
-                .ok_or_else(|| invalid("触发时间超出范围"));
+            match Local.from_local_datetime(&date) {
+                LocalResult::Single(trigger) => return Ok(Some(trigger.to_utc())),
+                LocalResult::Ambiguous(a, b) => return Ok(Some(a.max(b).to_utc())),
+                LocalResult::None => {}
+            }
+            date = outside_transition(date, 1, |d| {
+                Local.from_local_datetime(d) == LocalResult::None
+            })?;
         }
     }
 
@@ -358,7 +392,7 @@ impl CronExpression {
                     .filter(|day| *day > 0)
                     .ok_or_else(|| invalid("最后一天偏移超出当前月份"))?
             } else if self.nearest_weekday {
-                self.first(DAY)
+                self.first(DAY).min(last)
             } else {
                 return match self.next(DAY, date.day()).filter(|day| *day <= last) {
                     Some(day) => calendar_date(date.year(), date.month(), day),
@@ -486,61 +520,16 @@ fn add_duration(date: NaiveDateTime, duration: Duration) -> Result<NaiveDateTime
     date.checked_add_signed(duration)
         .ok_or_else(|| invalid("日期超出范围"))
 }
-
-fn standard_offset() -> Result<FixedOffset> {
-    static OFFSET: OnceLock<std::result::Result<FixedOffset, CronError>> = OnceLock::new();
-    OFFSET.get_or_init(local_standard_offset).clone()
-}
-
-#[cfg(unix)]
-fn local_standard_offset() -> Result<FixedOffset> {
-    crate::date_time_helper::standard_offset_at(Local::now().naive_local())
-        .ok_or_else(|| invalid("无法取得本地标准时区偏移"))
-}
-
-#[cfg(windows)]
-fn local_standard_offset() -> Result<FixedOffset> {
-    #[repr(C)]
-    #[derive(Default)]
-    struct SystemTime {
-        year: u16,
-        month: u16,
-        weekday: u16,
-        day: u16,
-        hour: u16,
-        minute: u16,
-        second: u16,
-        milliseconds: u16,
+fn outside_transition(
+    mut date: NaiveDateTime,
+    direction: i64,
+    within: impl Fn(&NaiveDateTime) -> bool,
+) -> Result<NaiveDateTime> {
+    while within(&add_duration(date, Duration::minutes(direction))?) {
+        date = add_duration(date, Duration::minutes(direction))?;
     }
-    #[repr(C)]
-    #[derive(Default)]
-    struct TimeZoneInformation {
-        bias: i32,
-        standard_name: [u16; 32],
-        standard_date: SystemTime,
-        standard_bias: i32,
-        daylight_name: [u16; 32],
-        daylight_date: SystemTime,
-        daylight_bias: i32,
+    while within(&date) {
+        date = add_duration(date, Duration::seconds(direction))?;
     }
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn GetTimeZoneInformation(information: *mut TimeZoneInformation) -> u32;
-    }
-    let mut information = TimeZoneInformation::default();
-    // SAFETY: 结构布局与 Win32 TIME_ZONE_INFORMATION 一致，输出存储有效。
-    if unsafe { GetTimeZoneInformation(&mut information) } == u32::MAX {
-        return Err(invalid("读取 Windows 时区失败"));
-    }
-    information
-        .bias
-        .checked_add(information.standard_bias)
-        .and_then(|bias| bias.checked_mul(-60))
-        .and_then(FixedOffset::east_opt)
-        .ok_or_else(|| invalid("本地时区偏移超出范围"))
-}
-
-#[cfg(not(any(unix, windows)))]
-fn local_standard_offset() -> Result<FixedOffset> {
-    Err(invalid("当前平台不支持本地标准时区查询"))
+    Ok(date)
 }

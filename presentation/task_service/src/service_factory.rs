@@ -25,7 +25,16 @@ struct BusinessTaskServices {
     message: crate::host_support::MessageResources,
     database: repository_core::module::ModuleDatabase<repository::BusinessModule>,
 }
+#[async_trait::async_trait]
 impl TaskServiceFactory for BusinessTaskServices {
+    async fn can_send_sms(
+        &self,
+        sms: &application_model::message::models::SendSmsDto,
+    ) -> Result<bool, common::app_error::AppError> {
+        application_service::authorize::service::can_send_sms(self.context.cache.as_ref(), sms)
+            .await
+    }
+
     fn message(&self) -> Box<dyn application_interface::services::message::MessageService + '_> {
         Box::new(application_service::message::service::MessageService::new(
             MessageContext {

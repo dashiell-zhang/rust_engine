@@ -70,6 +70,25 @@ pub struct ScheduleTaskContext {
     pub cron: Option<String>,
 }
 
+/// 普通执行错误遵循原有退避；明确失效的任务直接结束。
+#[derive(Debug)]
+pub enum QueueTaskError {
+    Retryable(String),
+    Terminal(String),
+}
+impl From<String> for QueueTaskError {
+    fn from(error: String) -> Self {
+        Self::Retryable(error)
+    }
+}
+impl std::fmt::Display for QueueTaskError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(text) | Self::Terminal(text) => f.write_str(text),
+        }
+    }
+}
+
 #[async_trait]
 /// 队列任务处理器
 pub trait QueueTaskHandler: Send + Sync {
@@ -83,6 +102,14 @@ pub trait QueueTaskHandler: Send + Sync {
     ) -> Result<QueueTaskResult, String> {
         self.execute(context).await?;
         Ok(QueueTaskResult::none())
+    }
+
+    /// 普通处理器错误仍可重试；仅能明确判定失效的任务覆写该入口。
+    async fn execute_attempt(
+        &self,
+        context: QueueTaskContext,
+    ) -> Result<QueueTaskResult, QueueTaskError> {
+        self.execute_with_result(context).await.map_err(Into::into)
     }
 
     /// 执行作用域结束时释放异步资源，完成和失败路径均调用。

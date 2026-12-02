@@ -15,22 +15,28 @@ impl<'a> LogManageService<'a> {
         Self { query }
     }
 
-    pub async fn get_log_list(&self, params: LogPageRequest) -> Result<LogPageListDto, AppError> {
+    pub async fn get_log_list(
+        &self,
+        params: LogPageRequest,
+        stopping: &common::cancellation::CancellationToken,
+    ) -> Result<LogPageListDto, AppError> {
         let skip = page_offset(params.page, params.page_size)?;
         let result = self
             .query
-            .query(LogQueryRequest {
-                skip,
-                take: params.page_size,
-                project: params.project,
-                machine_name: params.machine_name,
-                content: params.content,
-                level: params.level,
-                start_time: params.start_time,
-                end_time: params.end_time,
-            })
-            .await
-            .map_err(|error| AppError::internal(error.to_string()))?;
+            .query_with_cancellation(
+                LogQueryRequest {
+                    skip,
+                    take: params.page_size,
+                    project: params.project,
+                    machine_name: params.machine_name,
+                    content: params.content,
+                    level: params.level,
+                    start_time: params.start_time,
+                    end_time: params.end_time,
+                },
+                stopping,
+            )
+            .await?;
         let list = result
             .list
             .into_iter()

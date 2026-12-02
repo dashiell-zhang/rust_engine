@@ -837,7 +837,7 @@ impl<'a> ArticleService<'a> {
         let category_id = parse_article_category(&dto.category_id)?;
         ensure_article_category(db, category_id).await?;
 
-        let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref())?;
+        let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref());
         let id = self
             .context
             .id_generator
@@ -917,7 +917,7 @@ impl<'a> ArticleService<'a> {
         let category_id = parse_article_category(&dto.category_id)?;
         ensure_article_category(db, category_id).await?;
 
-        let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref())?;
+        let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref());
 
         let before_log = json!({
             "id": model.id,
@@ -1057,19 +1057,23 @@ struct PublicArticleChanges {
 }
 
 /// 仅在摘要为 null/空字符串且正文非空时自动生成，保留显式摘要的空白。
-fn resolve_digest(digest: Option<&str>, content: Option<&str>) -> Result<Option<String>, AppError> {
+fn resolve_digest(digest: Option<&str>, content: Option<&str>) -> Option<String> {
     if digest.is_some_and(|text| !text.is_empty()) {
-        return Ok(digest.map(str::to_owned));
+        return digest.map(str::to_owned);
     }
     let Some(content) = content.filter(|text| !text.is_empty()) else {
-        return Ok(digest.map(str::to_owned));
+        return digest.map(str::to_owned);
     };
     let text = common::string_helper::remove_html(content);
-    let units = text.encode_utf16().take(255).collect::<Vec<_>>();
-    // 源 string[..255] 按 UTF-16 截断；若截断代理项，Npgsql 严格编码同样会失败。
-    String::from_utf16(&units)
-        .map(Some)
-        .map_err(|_| AppError::internal("文章摘要截断产生了不完整的 UTF-16 字符"))
+    let mut used = 0;
+    Some(
+        text.chars()
+            .take_while(|ch| {
+                used += ch.len_utf16();
+                used <= 255
+            })
+            .collect(),
+    )
 }
 
 /// 按栏目 ID 批量加载栏目数据

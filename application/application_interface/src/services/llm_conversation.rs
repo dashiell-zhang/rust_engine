@@ -8,5 +8,6 @@ pub trait LlmConversationManageService: Send + Sync {
     async fn get_llm_conversation_list(
         &self,
         params: LlmConversationPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<LlmConversationPageListDto, AppError>;
 }

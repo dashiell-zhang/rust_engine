@@ -1207,7 +1207,9 @@ dependencies = [
  "skia-safe",
  "source_generator_core",
  "subtle",
+ "tempfile",
  "tokio",
+ "tracing",
  "unicode-segmentation",
  "urlencoding",
  "uuid",
@@ -5689,6 +5691,7 @@ name = "task_service"
 version = "0.1.0"
 dependencies = [
  "application_interface",
+ "application_model",
  "application_runtime",
  "application_service",
  "application_service_sms",

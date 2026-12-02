@@ -34,6 +34,9 @@ pub mod io_helper;
 /// 数据转换能力
 pub mod data_helper;
 
+/// 托管单次下载产生的文件。
+pub mod download_directory;
+
 /// Json 处理能力
 pub mod json_helper;
 

@@ -566,7 +566,9 @@ impl<'a> AuthorizeService<'a> {
         let code = rand::random_range(100000..1_000_000u32).to_string();
         let mut template_params = IndexMap::new();
         template_params.insert("code".to_string(), Some(code.clone()));
+        let deadline = Utc::now() + Duration::minutes(5);
         let payload = SendSmsDto {
+            verify_code_expires_at: Some(deadline.fixed_offset()),
             phone: Some(phone),
             sign_name: Some(String::new()),
             template_code: Some(String::new()),
@@ -575,7 +577,11 @@ impl<'a> AuthorizeService<'a> {
         .to_queue_json()
         .map_err(|error| AppError::internal(format!("短信任务参数序列化失败: {error}")))?;
         cache
-            .set_string_with_options(&code_key, &code, CacheEntryOptions::relative(validity))
+            .set_string_with_options(
+                &code_key,
+                &code,
+                CacheEntryOptions::absolute(deadline.into()),
+            )
             .await?;
         let queued = create_queue_task_single(
             self.context.app,
@@ -1038,6 +1044,31 @@ async fn save_user_password<C: ConnectionTrait + TransactionTrait>(
         .await
         .map_err(|error| AppError::internal(format!("密码更新失败: {error}")))?;
     Ok(())
+}
+
+/// 普通通知没有验证码期限；缓存不可用是可重试故障。
+pub async fn can_send_sms(
+    cache: &dyn distributed_cache::DistributedCache,
+    sms: &SendSmsDto,
+) -> Result<bool, AppError> {
+    let Some(deadline) = sms.verify_code_expires_at else {
+        return Ok(true);
+    };
+    let Some(code) = sms
+        .template_params
+        .as_ref()
+        .and_then(|p| p.get("code"))
+        .and_then(Option::as_deref)
+        .filter(|v| !v.is_empty())
+    else {
+        return Ok(false);
+    };
+    if Utc::now() >= deadline {
+        return Ok(false);
+    }
+    let key = build_phone_verify_code_key(sms.phone.as_deref().unwrap_or_default());
+    let current = cache.get_string(&key).await?;
+    Ok(current.as_deref() == Some(code) && Utc::now() < deadline)
 }
 
 /// 构建手机号验证码缓存键

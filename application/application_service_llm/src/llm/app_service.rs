@@ -47,64 +47,66 @@ impl<'a> LlmAppService<'a> {
     pub async fn get_llm_app_list(
         &self,
         params: LlmAppPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<LlmAppPageListDto, AppError> {
-        let skip = page_offset(params.page, params.page_size)?;
-
-        let mut query = llm_app::Entity::find().not_deleted(llm_app::Column::DeleteTime);
-
-        if let Some(keyword) = &params.keyword {
-            let keyword = keyword.trim();
-            if !keyword.is_empty() {
-                let pattern = repository_core::extensions::contains_pattern(keyword);
-                query = query.filter(
-                    llm_app::Column::Code
-                        .like(pattern.clone())
-                        .or(llm_app::Column::Name.like(pattern.clone()))
-                        .or(llm_app::Column::Remark.like(pattern)),
-                );
-            }
-        }
-
-        if let Some(is_enable) = params.is_enable {
-            query = query.filter(llm_app::Column::IsEnable.eq(is_enable));
-        }
-
-        let total = query
-            .clone()
-            .count(self.context.app.db)
-            .await
-            .map_err(to_app_error)?;
-        let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
-
-        if skip >= total {
-            return Ok(PageListDto {
-                total,
-                list: (total != 0).then(Vec::new),
-            });
-        }
-
-        let apps = query
-            .order_by_desc(llm_app::Column::Id)
-            .signed_page(skip, params.page_size)
-            .all(self.context.app.db)
-            .await
-            .map_err(to_app_error)?;
-
-        let model_details = load_model_details(
+        repository_core::postgres_operation::read_with_cancellation(
             self.context.app.db,
-            apps.iter().map(|item| item.llm_model_id).collect(),
+            stopping,
+            async |tx| {
+                let skip = page_offset(params.page, params.page_size)?;
+
+                let mut query = llm_app::Entity::find().not_deleted(llm_app::Column::DeleteTime);
+
+                if let Some(keyword) = &params.keyword {
+                    let keyword = keyword.trim();
+                    if !keyword.is_empty() {
+                        let pattern = repository_core::extensions::contains_pattern(keyword);
+                        query = query.filter(
+                            llm_app::Column::Code
+                                .like(pattern.clone())
+                                .or(llm_app::Column::Name.like(pattern.clone()))
+                                .or(llm_app::Column::Remark.like(pattern)),
+                        );
+                    }
+                }
+
+                if let Some(is_enable) = params.is_enable {
+                    query = query.filter(llm_app::Column::IsEnable.eq(is_enable));
+                }
+
+                let total = query.clone().count(tx).await.map_err(to_app_error)?;
+                let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
+
+                if skip >= total {
+                    return Ok(PageListDto {
+                        total,
+                        list: (total != 0).then(Vec::new),
+                    });
+                }
+
+                let apps = query
+                    .order_by_desc(llm_app::Column::Id)
+                    .signed_page(skip, params.page_size)
+                    .all(tx)
+                    .await
+                    .map_err(to_app_error)?;
+
+                let model_details =
+                    load_model_details(tx, apps.iter().map(|item| item.llm_model_id).collect())
+                        .await?;
+
+                let list = apps
+                    .into_iter()
+                    .map(|app| to_llm_app_dto(app, &model_details))
+                    .collect();
+
+                Ok(PageListDto {
+                    total,
+                    list: Some(list),
+                })
+            },
         )
-        .await?;
-
-        let list = apps
-            .into_iter()
-            .map(|app| to_llm_app_dto(app, &model_details))
-            .collect();
-
-        Ok(PageListDto {
-            total,
-            list: Some(list),
-        })
+        .await
     }
 
     /// 获取单个 LLM 应用配置
@@ -695,7 +697,7 @@ fn to_llm_app_dto(
 
 /// 加载模型名称映射
 async fn load_model_details(
-    db: &sea_orm::DatabaseConnection,
+    db: &impl sea_orm::ConnectionTrait,
     model_ids: Vec<i64>,
 ) -> Result<std::collections::HashMap<i64, (String, String, i32)>, AppError> {
     if model_ids.is_empty() {

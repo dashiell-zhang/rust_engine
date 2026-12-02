@@ -12,6 +12,7 @@ pub trait QueueTaskManageService: Send + Sync {
     async fn get_queue_task_list(
         &self,
         params: QueueTaskPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<QueueTaskPageListDto, AppError>;
     async fn retry_queue_task(&self, id: i64) -> Result<bool, AppError>;
 }
@@ -22,6 +23,7 @@ pub trait TaskSettingService: Send + Sync {
     async fn get_task_setting_list(
         &self,
         params: TaskSettingPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<TaskSettingPageListDto, AppError>;
     async fn update_task_setting(
         &self,
@@ -29,7 +31,10 @@ pub trait TaskSettingService: Send + Sync {
         dto: EditTaskSettingDto,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError>;
-    async fn get_args_schedule_task_name_list(&self) -> Result<Vec<String>, AppError>;
+    async fn get_args_schedule_task_name_list(
+        &self,
+        stopping: &common::cancellation::CancellationToken,
+    ) -> Result<Vec<String>, AppError>;
     async fn create_schedule_task(
         &self,
         dto: CreateScheduleTaskDto,

@@ -42,11 +42,12 @@ impl<'a> TaskCenterService<'a> {
     pub async fn get_task_setting_list(
         &self,
         params: TaskSettingPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<TaskSettingPageListDto, AppError> {
         let skip = page_offset(params.page, params.page_size)?;
         let result = self
             .management()
-            .query_settings(skip, params.page_size, params.category.as_deref())
+            .query_settings(skip, params.page_size, params.category.as_deref(), stopping)
             .await?;
         Ok(PageListDto {
             total: result.total,
@@ -99,8 +100,11 @@ impl<'a> TaskCenterService<'a> {
         Ok(true)
     }
 
-    pub async fn get_args_schedule_task_name_list(&self) -> Result<Vec<String>, AppError> {
-        self.management().args_schedule_names().await
+    pub async fn get_args_schedule_task_name_list(
+        &self,
+        stopping: &common::cancellation::CancellationToken,
+    ) -> Result<Vec<String>, AppError> {
+        self.management().args_schedule_names(stopping).await
     }
 
     pub async fn create_schedule_task(
@@ -168,18 +172,22 @@ impl<'a> TaskCenterService<'a> {
     pub async fn get_queue_task_list(
         &self,
         params: QueueTaskPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<QueueTaskPageListDto, AppError> {
         let skip = page_offset(params.page, params.page_size)?;
         let result = self
             .management()
-            .query_tasks(QueueTaskQuery {
-                skip,
-                take: params.page_size,
-                is_success: params.is_success,
-                start: params.start_create_time,
-                end: params.end_create_time,
-                parameter_keyword: params.parameter_keyword,
-            })
+            .query_tasks(
+                QueueTaskQuery {
+                    skip,
+                    take: params.page_size,
+                    is_success: params.is_success,
+                    start: params.start_create_time,
+                    end: params.end_create_time,
+                    parameter_keyword: params.parameter_keyword,
+                },
+                stopping,
+            )
             .await?;
         Ok(PageListDto {
             total: result.total,

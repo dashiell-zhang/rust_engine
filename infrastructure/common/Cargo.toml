@@ -10,6 +10,8 @@ runtime = ["resource-cleanup", "tokio/full", "dep:distributed_cache", "dep:distr
 resource-cleanup = ["dep:tokio", "tokio/time"]
 
 [dependencies]
+tempfile = "3.27.0"
+tracing = "0.1.44"
 cancellation = { path = "../cancellation" }
 icu_casemap = "2.4.0"
 icu_collator = "2.4.0"

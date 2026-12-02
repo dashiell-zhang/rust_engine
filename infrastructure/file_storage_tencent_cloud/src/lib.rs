@@ -209,16 +209,20 @@ impl AppFileStorage for TencentCosFileStorage {
 
     /// 下载文件
     async fn file_download(&self, remote_path: &str, local_path: &str) -> Result<bool, AppError> {
-        // 源组件先按最后一个正斜杠取得目录并创建，再发起远程下载。
-        let local_directory = local_path
-            .rfind('/')
-            .map(|index| &local_path[..=index])
-            .filter(|directory| !directory.is_empty())
-            .ok_or_else(|| AppError::internal("腾讯云 COS 下载目标缺少目录"))?;
-        fs::create_dir_all(local_directory)
+        let target = Path::new(local_path);
+        let name = target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .filter(|_| !local_path.ends_with(std::path::is_separator))
+            .ok_or_else(|| AppError::internal("腾讯云 COS 下载目标缺少文件名"))?;
+        let directory = target
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(directory)
             .await
             .map_err(|error| AppError::internal(format!("创建文件目录失败: {error}")))?;
-        self.download_object(remote_path, local_path, local_directory)
+        self.download_object(remote_path, local_path, directory, name)
             .await
     }
 

@@ -13,8 +13,10 @@ impl application_interface::services::task_center::QueueTaskManageService
     async fn get_queue_task_list(
         &self,
         params: QueueTaskPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<QueueTaskPageListDto, AppError> {
-        crate::task_center::service::TaskCenterService::get_queue_task_list(self, params).await
+        crate::task_center::service::TaskCenterService::get_queue_task_list(self, params, stopping)
+            .await
     }
     async fn retry_queue_task(&self, id: i64) -> Result<bool, AppError> {
         crate::task_center::service::TaskCenterService::retry_queue_task(self, id).await
@@ -28,8 +30,12 @@ impl application_interface::services::task_center::TaskSettingService
     async fn get_task_setting_list(
         &self,
         params: TaskSettingPageRequest,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<TaskSettingPageListDto, AppError> {
-        crate::task_center::service::TaskCenterService::get_task_setting_list(self, params).await
+        crate::task_center::service::TaskCenterService::get_task_setting_list(
+            self, params, stopping,
+        )
+        .await
     }
     async fn update_task_setting(
         &self,
@@ -45,8 +51,14 @@ impl application_interface::services::task_center::TaskSettingService
         )
         .await
     }
-    async fn get_args_schedule_task_name_list(&self) -> Result<Vec<String>, AppError> {
-        crate::task_center::service::TaskCenterService::get_args_schedule_task_name_list(self).await
+    async fn get_args_schedule_task_name_list(
+        &self,
+        stopping: &common::cancellation::CancellationToken,
+    ) -> Result<Vec<String>, AppError> {
+        crate::task_center::service::TaskCenterService::get_args_schedule_task_name_list(
+            self, stopping,
+        )
+        .await
     }
     async fn create_schedule_task(
         &self,

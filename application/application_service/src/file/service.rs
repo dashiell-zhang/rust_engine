@@ -130,7 +130,7 @@ impl<'a> FileService<'a> {
         let normalized_sign = dto.sign.clone();
         let relative_path = format!("{base_path}/{storage_file_name}").replace('\\', "/");
 
-        file::ActiveModel {
+        let inserted = file::ActiveModel {
             row_version: Default::default(),
             id: Set(file_id),
             name: Set(dto.file_name.clone()),
@@ -147,8 +147,16 @@ impl<'a> FileService<'a> {
             is_public_read: Set(dto.is_public_read),
         }
         .insert_versioned(self.context.app.db)
-        .await
-        .map_err(|error| AppError::internal(format!("写入文件记录失败: {error}")))?;
+        .await;
+        if let Err(error) = inserted {
+            if self.context.file_storage.is_none()
+                && metadata_rejected(&error)
+                && let Err(cleanup) = fs::remove_file(&file_path).await
+            {
+                tracing::warn!(path = %file_path.display(), %cleanup, "上传元数据被拒绝，清理本次文件失败");
+            }
+            return Err(AppError::internal(format!("写入文件记录失败: {error}")));
+        }
 
         write_data_update_log(
             self.context.app,
@@ -527,7 +535,14 @@ impl<'a> FileService<'a> {
     ) -> Result<String, AppError> {
         let file_storage = match self.context.file_storage {
             Some(storage) if !is_public_read => storage,
-            _ => return Ok(format!("{}{}", self.context.public_base_url, path)),
+            _ if self.context.public_base_url.is_empty() => return Ok(path.to_owned()),
+            _ => {
+                return Ok(format!(
+                    "{}/{}",
+                    self.context.public_base_url.trim_end_matches('/'),
+                    path.trim_start_matches('/')
+                ));
+            }
         };
         file_storage
             .get_file_url(path, TimeDelta::minutes(10), is_inline)?
@@ -554,24 +569,45 @@ impl<'a> FileService<'a> {
 
     /// 获取文件本地读取信息
     ///
-    /// 只返回本地路径，缺失文件由宿主响应层处理，不自动下载云文件。
+    /// 仅从存储记录中的对象键下载；私有云文件由签名地址提供。
     pub async fn get_file_local_content(
         &self,
         file_id: i64,
         allow_private: bool,
     ) -> Result<FileLocalContentDto, AppError> {
         let model = self.get_file_model(file_id).await?;
-
-        if !model.is_public_read && !allow_private {
-            return Err(AppError::unauthorized("当前文件不允许匿名访问"));
+        if !model.is_public_read {
+            if self.context.file_storage.is_some() {
+                return Err(AppError::bad_request("通过指定的文件ID未找到任何文件"));
+            }
+            if !allow_private {
+                return Err(AppError::unauthorized("当前文件不允许匿名访问"));
+            }
         }
-
-        let local_path = Path::new(self.context.root_path).join(&model.path);
-
+        let (local_path, download) = if let Some(storage) = self.context.file_storage {
+            let dir = common::download_directory::DownloadDirectory::create()
+                .map_err(|error| AppError::internal(format!("创建下载目录失败: {error}")))?;
+            let target = dir.path().join("content");
+            if !storage
+                .file_download(
+                    &model.path,
+                    target
+                        .to_str()
+                        .ok_or_else(|| AppError::internal("下载路径无效"))?,
+                )
+                .await?
+            {
+                return Err(AppError::bad_request("文件下载失败"));
+            }
+            (target, Some(dir))
+        } else {
+            (Path::new(self.context.root_path).join(&model.path), None)
+        };
         Ok(FileLocalContentDto {
             file_name: model.name,
             path: model.path,
             local_path,
+            download,
         })
     }
 
@@ -700,20 +736,51 @@ impl<'a> FileService<'a> {
     }
 }
 
-/// 移动文件
-async fn move_file(from: &str, to: &Path) -> Result<(), AppError> {
-    match fs::rename(from, to).await {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            fs::copy(from, to)
-                .await
-                .map_err(|error| AppError::internal(format!("移动文件失败: {error}")))?;
-            fs::remove_file(from)
-                .await
-                .map_err(|error| AppError::internal(format!("清理临时文件失败: {error}")))?;
-            Ok(())
+/// 仅处理数据库明确拒绝的写入，无法确认提交结果时保留文件。
+fn metadata_rejected(error: &sea_orm::DbErr) -> bool {
+    use sea_orm::{DbErr, RuntimeErr};
+    match error {
+        DbErr::Exec(RuntimeErr::SqlxError(error)) | DbErr::Query(RuntimeErr::SqlxError(error)) => {
+            error
+                .as_database_error()
+                .and_then(|e| e.code())
+                .is_some_and(|code| {
+                    matches!(
+                        code.as_ref(),
+                        "55P03" | "23503" | "23502" | "23514" | "23505"
+                    )
+                })
         }
+        _ => false,
     }
+}
+
+/// 不覆盖目标，即使发号冲突，也只允许补偿本次拥有的文件。
+async fn move_file(from: &str, to: &Path) -> Result<(), AppError> {
+    let from = std::path::PathBuf::from(from);
+    let to = to.to_owned();
+    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        match std::fs::hard_link(&from, &to) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+            Err(_) => {
+                let mut source = std::fs::File::open(&from)?;
+                let mut target = std::fs::File::create_new(&to)?;
+                let mut guard = TemporaryFileGuard::new(&to);
+                let copied = std::io::copy(&mut source, &mut target);
+                drop(target);
+                copied?;
+                guard.preserve();
+            }
+        }
+        let mut guard = TemporaryFileGuard::new(&to);
+        std::fs::remove_file(from)?;
+        guard.preserve();
+        Ok(())
+    })
+    .await
+    .map_err(|error| AppError::internal(format!("移动文件任务失败: {error}")))?
+    .map_err(|error| AppError::internal(format!("移动文件失败: {error}")))
 }
 
 /// 校验上传文件请求
