@@ -1,4 +1,5 @@
 use common::crypto_helper::hash_password_pbkdf2_sha256;
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::{SoftDeleteQueryExt, not_deleted_expr};
 use repository::{
     function_authorize, region_area, region_city, region_province, role, user, user_info, user_role,
@@ -14,7 +15,7 @@ use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
 use application_interface::error::AppError;
-use application_runtime::context::{AppContext, CurrentUser};
+use application_model::shared::current_user::CurrentUser;
 
 use crate::permission_tree::load_permission_tree;
 use crate::write_support::{
@@ -30,14 +31,14 @@ use super::models::{
 
 /// 用户模块应用服务
 pub struct UserService<'a> {
-    /// 用户模块上下文
-    context: AppContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
 }
 
 impl<'a> UserService<'a> {
     /// 创建用户模块应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { context }
+    pub fn new(db: &'a DatabaseConnection, id_generator: &'a IdentifierGenerator) -> Self {
+        Self { db, id_generator }
     }
 
     /// 校验编辑用户请求
@@ -115,7 +116,7 @@ impl<'a> UserService<'a> {
             .select_only()
             .column(user::Column::Id)
             .filter(base_condition.clone())
-            .count(self.context.db)
+            .count(self.db)
             .await
             .map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
@@ -132,13 +133,13 @@ impl<'a> UserService<'a> {
             .order_by_desc(user::Column::Id)
             .signed_page(skip, params.page_size)
             .into_model::<UserSummary>()
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
         // 角色信息单独批量查询 避免列表场景下出现 N + 1 查询
         let user_ids = users.iter().map(|item| item.id).collect::<Vec<_>>();
-        let roles = load_roles_for_users(self.context.db, &user_ids)
+        let roles = load_roles_for_users(self.db, &user_ids)
             .await
             .map_err(to_app_error)?;
         let list = users
@@ -158,7 +159,7 @@ impl<'a> UserService<'a> {
             .filter(user::Column::Id.eq(target_id))
             .not_deleted(user::Column::DeleteTime)
             .into_partial_model::<UserSummary>()
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -174,7 +175,7 @@ impl<'a> UserService<'a> {
             .filter(role::Column::DeleteTime.is_null())
             .order_by_asc(user_role::Column::Id)
             .into_tuple::<String>()
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
         Ok(Some(user_model.into_dto(role_codes.join(","), None)))
@@ -189,7 +190,7 @@ impl<'a> UserService<'a> {
             .select_only()
             .column(user_role::Column::RoleId)
             .into_tuple::<i64>()
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?
             .into_iter()
@@ -200,7 +201,7 @@ impl<'a> UserService<'a> {
             .select_only()
             .columns([role::Column::Id, role::Column::Name, role::Column::Remark])
             .into_tuple::<(i64, String, Option<String>)>()
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -221,7 +222,7 @@ impl<'a> UserService<'a> {
         dto: SetUserRoleDto,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = crate::write_support::begin_serializable(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.db).await?;
 
         if dto.is_check {
             if user::Entity::find_by_id(dto.user_id)
@@ -245,7 +246,7 @@ impl<'a> UserService<'a> {
         // 勾选时补关系 取消时做软删除 保持和现有角色授权关系一致
         if dto.is_check {
             if existing.is_none() {
-                let relation_id = self.context.id_generator.get_id().await.map_err(|error| {
+                let relation_id = self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成用户角色关联主键失败: {error}"))
                 })?;
                 let audit_fields = build_create_full_audit_fields(current_user);
@@ -288,7 +289,7 @@ impl<'a> UserService<'a> {
 
     /// 获取用户功能树
     pub async fn get_user_function(&self, user_id: i64) -> Result<Vec<UserFunctionDto>, AppError> {
-        let role_ids = load_user_role_ids(self.context.db, user_id)
+        let role_ids = load_user_role_ids(self.db, user_id)
             .await
             .map_err(to_app_error)?;
         let mut owner = Condition::any().add(function_authorize::Column::UserId.eq(user_id));
@@ -296,7 +297,7 @@ impl<'a> UserService<'a> {
             owner = owner.add(function_authorize::Column::RoleId.is_in(role_ids));
         }
         load_permission_tree(
-            self.context.db,
+            self.db,
             owner,
             |id, name, is_check, sign, child_list, function_list| UserFunctionDto {
                 id,
@@ -317,7 +318,7 @@ impl<'a> UserService<'a> {
         dto: SetUserFunctionDto,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = begin_transaction(self.db).await?;
         let role_ids = load_user_role_ids(&tx, dto.user_id)
             .await
             .map_err(to_app_error)?;
@@ -338,7 +339,7 @@ impl<'a> UserService<'a> {
         // 用户功能允许直授 但不允许单独移除从角色继承而来的权限
         if dto.is_check {
             if existing.is_none() {
-                let authorize_id = self.context.id_generator.get_id().await.map_err(|error| {
+                let authorize_id = self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成功能授权主键失败: {error}"))
                 })?;
                 let audit_fields = build_create_full_audit_fields(current_user);
@@ -398,7 +399,7 @@ impl<'a> UserService<'a> {
             .ok_or_else(|| AppError::bad_request("密码不可以为空"))?;
 
         // 用户基础信息与角色关系在同一事务中提交
-        let tx = crate::write_support::begin_serializable(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.db).await?;
 
         if user::Entity::find()
             .filter(user::Column::UserName.eq(&dto.user_name))
@@ -417,7 +418,6 @@ impl<'a> UserService<'a> {
         Self::ensure_active_roles(&tx, &role_ids).await?;
         ensure_phone_available(&tx, &phone, None).await?;
         let user_id = self
-            .context
             .id_generator
             .get_id()
             .await
@@ -448,7 +448,7 @@ impl<'a> UserService<'a> {
 
         for role_id in &role_ids {
             let relation_id =
-                self.context.id_generator.get_id().await.map_err(|error| {
+                self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成用户角色主键失败: {error}"))
                 })?;
             let audit_fields = build_create_full_audit_fields(current_user);
@@ -488,7 +488,7 @@ impl<'a> UserService<'a> {
     ) -> Result<bool, AppError> {
         Self::validate_edit_user(&dto)?;
 
-        let tx = crate::write_support::begin_serializable(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.db).await?;
 
         if user::Entity::find()
             .filter(user::Column::UserName.eq(&dto.user_name))
@@ -576,7 +576,7 @@ impl<'a> UserService<'a> {
 
         for role_id in &new_role_ids {
             let relation_id =
-                self.context.id_generator.get_id().await.map_err(|error| {
+                self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成用户角色主键失败: {error}"))
                 })?;
             let audit_fields = build_create_full_audit_fields(current_user);
@@ -613,7 +613,7 @@ impl<'a> UserService<'a> {
         target_id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = crate::write_support::begin_serializable(self.context.db).await?;
+        let tx = crate::write_support::begin_serializable(self.db).await?;
         let user_model = user::Entity::find()
             .filter(user::Column::Id.eq(target_id))
             .not_deleted(user::Column::DeleteTime)
@@ -671,7 +671,7 @@ impl<'a> UserService<'a> {
         let user_exists = user::Entity::find()
             .filter(user::Column::Id.eq(target_id))
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?
             .is_some();
@@ -683,13 +683,13 @@ impl<'a> UserService<'a> {
         let user_profile = user_info::Entity::find()
             .filter(user_info::Column::UserId.eq(target_id))
             .not_deleted(user_info::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
         // 地区详情仅在存在区县标识时才继续级联查询
         let region_detail = match user_profile.as_ref().and_then(|item| item.region_area_id) {
-            Some(region_area_id) => load_region_detail(self.context.db, region_area_id).await?,
+            Some(region_area_id) => load_region_detail(self.db, region_area_id).await?,
             None => None,
         };
 
@@ -712,7 +712,7 @@ impl<'a> UserService<'a> {
         let user_exists = user::Entity::find()
             .filter(user::Column::Id.eq(target_id))
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?
             .is_some();
@@ -725,7 +725,7 @@ impl<'a> UserService<'a> {
             let region_exists = region_area::Entity::find()
                 .filter(region_area::Column::Id.eq(region_area_id))
                 .not_deleted(region_area::Column::DeleteTime)
-                .one(self.context.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?
                 .is_some();
@@ -738,13 +738,13 @@ impl<'a> UserService<'a> {
         let existing = user_info::Entity::find()
             .filter(user_info::Column::UserId.eq(target_id))
             .not_deleted(user_info::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
         if let Some(existing) = existing {
             // 已有资料时走更新路径 保留原记录主键
-            let tx = begin_transaction(self.context.db).await?;
+            let tx = begin_transaction(self.db).await?;
             let before_log = json!({
                 "id": existing.id,
                 "user_id": existing.user_id,
@@ -765,7 +765,7 @@ impl<'a> UserService<'a> {
 
             write_data_update_log_with_connection(
                 &tx,
-                self.context.id_generator,
+                self.id_generator,
                 "UserInfo",
                 updated_model.id,
                 "update",
@@ -785,9 +785,9 @@ impl<'a> UserService<'a> {
                 .map_err(|error| AppError::internal(format!("提交事务失败: {error}")))?;
         } else {
             // 首次维护资料时直接创建一条附属记录
-            let tx = begin_transaction(self.context.db).await?;
+            let tx = begin_transaction(self.db).await?;
             let user_info_id =
-                self.context.id_generator.get_id().await.map_err(|error| {
+                self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成用户资料主键失败: {error}"))
                 })?;
             let normalized_address = normalize_optional_text(dto.address);
@@ -818,7 +818,7 @@ impl<'a> UserService<'a> {
 
             write_data_update_log_with_connection(
                 &tx,
-                self.context.id_generator,
+                self.id_generator,
                 "UserInfo",
                 user_info_id,
                 "create",
@@ -1038,20 +1038,23 @@ fn to_app_error(error: DbErr) -> AppError {
 }
 
 mod webapi_impl {
+    use distributed_cache::DistributedCache;
     use distributed_cache::DistributedCacheExt;
+    use distributed_lock::DistributedLock;
     use distributed_lock::LockGuard;
     use repository::extensions::SoftDeleteQueryExt;
+    use sea_orm::DatabaseConnection;
 
     use super::UserService;
     use crate::region::service::RegionWebApiService;
 
     use application_interface::error::AppError;
     use application_model::region::models::RegionDto;
+    use application_model::shared::current_user::CurrentUser;
     use application_model::user::models::{
         EditUserDto, EditUserPhoneBySmsDto, EditUserProfileDto, PageListDto, SetUserFunctionDto,
         SetUserRoleDto, UserDto, UserFunctionDto, UserPageRequest, UserProfileDto, UserRoleDto,
     };
-    use application_runtime::context::{CurrentUser, WebApiContext};
     use repository::user;
     use repository_core::versioned::VersionedActiveModel;
     use sea_orm::{IntoActiveModel, Set};
@@ -1059,14 +1062,29 @@ mod webapi_impl {
 
     /// WebAPI 宿主用户应用服务
     pub struct UserWebApiService<'a> {
-        /// 用户模块上下文
-        context: WebApiContext<'a>,
+        users: UserService<'a>,
+        db: &'a DatabaseConnection,
+        cache: Option<&'a dyn DistributedCache>,
+        distributed_lock: &'a dyn DistributedLock,
+        regions: RegionWebApiService<'a>,
     }
 
     impl<'a> UserWebApiService<'a> {
         /// 创建 WebAPI 宿主特化用户应用服务
-        pub fn new(context: WebApiContext<'a>) -> Self {
-            Self { context }
+        pub fn new(
+            users: UserService<'a>,
+            db: &'a DatabaseConnection,
+            cache: Option<&'a dyn DistributedCache>,
+            distributed_lock: &'a dyn DistributedLock,
+            regions: RegionWebApiService<'a>,
+        ) -> Self {
+            Self {
+                users,
+                db,
+                cache,
+                distributed_lock,
+                regions,
+            }
         }
 
         /// 构建用户名互斥锁键
@@ -1085,8 +1103,7 @@ mod webapi_impl {
                 return Ok(None);
             };
 
-            self.context
-                .distributed_lock
+            self.distributed_lock
                 .try_lock(&lock_key, Duration::ZERO, 1)
                 .await
                 .map_err(AppError::from)
@@ -1097,14 +1114,12 @@ mod webapi_impl {
             &self,
             params: UserPageRequest,
         ) -> Result<PageListDto<UserDto>, AppError> {
-            UserService::new(self.context.app)
-                .get_user_list(params)
-                .await
+            self.users.get_user_list(params).await
         }
 
         /// 获取单个用户
         pub async fn get_user(&self, target_id: i64) -> Result<Option<UserDto>, AppError> {
-            UserService::new(self.context.app).get_user(target_id).await
+            self.users.get_user(target_id).await
         }
 
         /// 获取用户角色列表
@@ -1112,9 +1127,7 @@ mod webapi_impl {
             &self,
             target_id: i64,
         ) -> Result<Vec<UserRoleDto>, AppError> {
-            UserService::new(self.context.app)
-                .get_user_role_list(target_id)
-                .await
+            self.users.get_user_role_list(target_id).await
         }
 
         /// 设置用户角色
@@ -1124,7 +1137,6 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
             let _assignment = self
-                .context
                 .distributed_lock
                 .lock(
                     crate::write_support::ROLE_ASSIGNMENT_LOCK,
@@ -1132,9 +1144,7 @@ mod webapi_impl {
                     1,
                 )
                 .await?;
-            UserService::new(self.context.app)
-                .set_user_role(dto, current_user)
-                .await
+            self.users.set_user_role(dto, current_user).await
         }
 
         /// 获取用户功能树
@@ -1142,9 +1152,7 @@ mod webapi_impl {
             &self,
             target_id: i64,
         ) -> Result<Vec<UserFunctionDto>, AppError> {
-            UserService::new(self.context.app)
-                .get_user_function(target_id)
-                .await
+            self.users.get_user_function(target_id).await
         }
 
         /// 设置用户功能
@@ -1153,9 +1161,7 @@ mod webapi_impl {
             dto: SetUserFunctionDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            UserService::new(self.context.app)
-                .set_user_function(dto, current_user)
-                .await
+            self.users.set_user_function(dto, current_user).await
         }
 
         /// 创建用户
@@ -1165,7 +1171,6 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<String, AppError> {
             let _assignment = self
-                .context
                 .distributed_lock
                 .lock(
                     crate::write_support::ROLE_ASSIGNMENT_LOCK,
@@ -1174,7 +1179,6 @@ mod webapi_impl {
                 )
                 .await?;
             let _phone_lock = self
-                .context
                 .distributed_lock
                 .lock(
                     &crate::write_support::phone_lock_key(dto.phone.trim()),
@@ -1194,9 +1198,7 @@ mod webapi_impl {
                 lock_guard
             };
 
-            UserService::new(self.context.app)
-                .create_user(dto, current_user)
-                .await
+            self.users.create_user(dto, current_user).await
         }
 
         /// 更新用户
@@ -1207,7 +1209,6 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
             let _assignment = self
-                .context
                 .distributed_lock
                 .lock(
                     crate::write_support::ROLE_ASSIGNMENT_LOCK,
@@ -1216,7 +1217,6 @@ mod webapi_impl {
                 )
                 .await?;
             let _phone_lock = self
-                .context
                 .distributed_lock
                 .lock(
                     &crate::write_support::phone_lock_key(dto.phone.trim()),
@@ -1236,9 +1236,7 @@ mod webapi_impl {
                 lock_guard
             };
 
-            UserService::new(self.context.app)
-                .update_user(target_id, dto, current_user)
-                .await
+            self.users.update_user(target_id, dto, current_user).await
         }
 
         /// 删除用户
@@ -1248,7 +1246,6 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
             let _assignment = self
-                .context
                 .distributed_lock
                 .lock(
                     crate::write_support::ROLE_ASSIGNMENT_LOCK,
@@ -1256,9 +1253,7 @@ mod webapi_impl {
                     1,
                 )
                 .await?;
-            UserService::new(self.context.app)
-                .delete_user(target_id, current_user)
-                .await
+            self.users.delete_user(target_id, current_user).await
         }
 
         /// 获取指定用户资料
@@ -1266,9 +1261,7 @@ mod webapi_impl {
             &self,
             target_id: i64,
         ) -> Result<Option<UserProfileDto>, AppError> {
-            UserService::new(self.context.app)
-                .get_user_profile(target_id)
-                .await
+            self.users.get_user_profile(target_id).await
         }
 
         /// 更新指定用户资料
@@ -1278,14 +1271,14 @@ mod webapi_impl {
             dto: EditUserProfileDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            UserService::new(self.context.app)
+            self.users
                 .update_user_profile(target_id, dto, current_user)
                 .await
         }
 
         /// 获取省份字典列表
         pub async fn get_region_province_list(&self) -> Result<Vec<RegionDto>, AppError> {
-            RegionWebApiService::new(self.context).get_provinces().await
+            self.regions.get_provinces().await
         }
 
         /// 获取指定省份下的城市字典列表
@@ -1293,16 +1286,12 @@ mod webapi_impl {
             &self,
             province_id: i32,
         ) -> Result<Vec<RegionDto>, AppError> {
-            RegionWebApiService::new(self.context)
-                .get_cities(province_id)
-                .await
+            self.regions.get_cities(province_id).await
         }
 
         /// 获取指定城市下的区县字典列表
         pub async fn get_region_area_list(&self, city_id: i32) -> Result<Vec<RegionDto>, AppError> {
-            RegionWebApiService::new(self.context)
-                .get_areas(city_id)
-                .await
+            self.regions.get_areas(city_id).await
         }
 
         /// 通过短信验证码修改当前用户手机号
@@ -1311,7 +1300,7 @@ mod webapi_impl {
             request: EditUserPhoneBySmsDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            let Some(cache) = self.context.cache else {
+            let Some(cache) = self.cache else {
                 return Err(AppError::internal("当前宿主未启用缓存，无法校验短信验证码"));
             };
 
@@ -1328,7 +1317,6 @@ mod webapi_impl {
             }
 
             let _phone_lock = self
-                .context
                 .distributed_lock
                 .lock(
                     &crate::write_support::phone_lock_key(&phone),
@@ -1339,7 +1327,7 @@ mod webapi_impl {
                 .map_err(crate::write_support::phone_lock_error)?;
             let user_model = user::Entity::find_by_id(current_user.user_id)
                 .not_deleted(user::Column::DeleteTime)
-                .one(self.context.app.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?;
 
@@ -1347,8 +1335,7 @@ mod webapi_impl {
                 return Err(AppError::bad_request("账户不存在"));
             };
 
-            super::ensure_phone_available(self.context.app.db, &phone, Some(current_user.user_id))
-                .await?;
+            super::ensure_phone_available(self.db, &phone, Some(current_user.user_id)).await?;
 
             // 与源仓储的变更跟踪一致：相同值不更新版本及审计时间。
             if user_model.phone == phone {
@@ -1357,7 +1344,7 @@ mod webapi_impl {
             let mut active = user_model.into_active_model();
             active.phone = Set(phone);
             active
-                .update_versioned(self.context.app.db)
+                .update_versioned(self.db)
                 .await
                 .map_err(repository_core::versioned::write_error)?;
 

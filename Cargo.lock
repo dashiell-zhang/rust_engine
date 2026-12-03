@@ -14,7 +14,6 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "application_service",
  "application_service_llm",
  "axum",
@@ -231,32 +230,11 @@ dependencies = [
 ]
 
 [[package]]
-name = "application_runtime"
-version = "0.1.0"
-dependencies = [
- "application_interface",
- "application_model",
- "common",
- "distributed_cache",
- "distributed_lock",
- "email",
- "file_storage",
- "http_client",
- "identifier_generator",
- "jwt_auth",
- "llm",
- "sea-orm",
- "serde",
- "sms",
-]
-
-[[package]]
 name = "application_service"
 version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "application_service_payment",
  "async-recursion",
  "async-trait",
@@ -266,8 +244,11 @@ dependencies = [
  "distributed_lock",
  "email",
  "event_bus",
+ "file_storage",
  "http_client",
+ "identifier_generator",
  "indexmap",
+ "jwt_auth",
  "logger_database",
  "queue_task_database",
  "rand 0.10.4",
@@ -276,7 +257,6 @@ dependencies = [
  "sea-orm",
  "serde",
  "serde_json",
- "source_generator_runtime",
  "tokio",
  "tracing",
  "uuid",
@@ -288,12 +268,13 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "async-stream",
  "async-trait",
  "chrono",
  "common",
+ "distributed_lock",
  "futures-util",
+ "identifier_generator",
  "llm",
  "regex",
  "repository",
@@ -309,13 +290,13 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "async-trait",
  "base64 0.23.1",
  "chrono",
  "common",
  "distributed_cache",
  "distributed_lock",
+ "http_client",
  "pem",
  "repository",
  "repository_core",
@@ -335,7 +316,6 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "async-trait",
  "common",
  "sms",
@@ -1070,7 +1050,6 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "application_service",
  "application_service_llm",
  "async-trait",
@@ -5695,7 +5674,6 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "application_service",
  "application_service_sms",
  "async-trait",
@@ -6513,7 +6491,6 @@ version = "0.1.0"
 dependencies = [
  "application_interface",
  "application_model",
- "application_runtime",
  "application_service",
  "application_service_llm",
  "application_service_payment",

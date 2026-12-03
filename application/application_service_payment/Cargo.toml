@@ -4,8 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+http_client = { path = "../../infrastructure/http_client" }
 distributed_lock = { path = "../../infrastructure/distributed_lock" }
-application_runtime = { path = "../application_runtime" }
 async-trait = "0.1.92"
 repository_core = { path = "../../infrastructure/repository_core" }
 application_interface = { path = "../application_interface" }

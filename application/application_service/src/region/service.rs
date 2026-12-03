@@ -1,4 +1,3 @@
-use application_runtime::context::AppContext;
 use common::app_error::AppError;
 use repository::extensions::SoftDeleteQueryExt;
 use repository::{region_area, region_city, region_province, region_town};
@@ -15,8 +14,8 @@ pub struct RegionService<'a, C = DatabaseConnection> {
 
 impl<'a> RegionService<'a> {
     /// 创建地区字典应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { db: context.db }
+    pub fn new(db: &'a DatabaseConnection) -> Self {
+        Self { db }
     }
 }
 
@@ -177,36 +176,36 @@ fn to_app_error(error: sea_orm::DbErr) -> AppError {
 
 mod webapi_impl {
     use super::RegionService;
+    use distributed_cache::DistributedCache;
 
     use application_model::region::models::{RegionDto, TownDto};
-    use application_runtime::context::WebApiContext;
     use common::app_error::AppError;
     use distributed_cache::{CacheEntryOptions, DistributedCacheExt};
 
     /// WebAPI 宿主地区字典应用服务
     pub struct RegionWebApiService<'a> {
-        /// 应用层上下文
-        context: WebApiContext<'a>,
+        regions: RegionService<'a>,
+        cache: Option<&'a dyn DistributedCache>,
     }
 
     impl<'a> RegionWebApiService<'a> {
         /// 创建 WebAPI 宿主特化地区字典应用服务
-        pub fn new(context: WebApiContext<'a>) -> Self {
-            Self { context }
+        pub fn new(regions: RegionService<'a>, cache: Option<&'a dyn DistributedCache>) -> Self {
+            Self { regions, cache }
         }
 
         /// 获取全部省份列表
         pub async fn get_provinces(&self) -> Result<Vec<RegionDto>, AppError> {
             const CACHE_KEY: &str = "region:provinces";
 
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Some(cached) = cache.get_string(CACHE_KEY).await?
                 && let Ok(list) = serde_json::from_str::<Vec<RegionDto>>(&cached)
             {
                 return Ok(list);
             }
 
-            let list = RegionService::new(self.context.app).get_provinces().await?;
+            let list = self.regions.get_provinces().await?;
             self.try_set_cache(CACHE_KEY, &list).await;
 
             Ok(list)
@@ -216,16 +215,14 @@ mod webapi_impl {
         pub async fn get_cities(&self, province_id: i32) -> Result<Vec<RegionDto>, AppError> {
             let cache_key = format!("region:cities:{province_id}");
 
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Some(cached) = cache.get_string(&cache_key).await?
                 && let Ok(list) = serde_json::from_str::<Vec<RegionDto>>(&cached)
             {
                 return Ok(list);
             }
 
-            let list = RegionService::new(self.context.app)
-                .get_cities(province_id)
-                .await?;
+            let list = self.regions.get_cities(province_id).await?;
             self.try_set_cache(&cache_key, &list).await;
 
             Ok(list)
@@ -235,16 +232,14 @@ mod webapi_impl {
         pub async fn get_areas(&self, city_id: i32) -> Result<Vec<RegionDto>, AppError> {
             let cache_key = format!("region:areas:{city_id}");
 
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Some(cached) = cache.get_string(&cache_key).await?
                 && let Ok(list) = serde_json::from_str::<Vec<RegionDto>>(&cached)
             {
                 return Ok(list);
             }
 
-            let list = RegionService::new(self.context.app)
-                .get_areas(city_id)
-                .await?;
+            let list = self.regions.get_areas(city_id).await?;
             self.try_set_cache(&cache_key, &list).await;
 
             Ok(list)
@@ -254,16 +249,14 @@ mod webapi_impl {
         pub async fn get_towns(&self, area_id: i32) -> Result<Vec<TownDto>, AppError> {
             let cache_key = format!("region:towns:{area_id}");
 
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Some(cached) = cache.get_string(&cache_key).await?
                 && let Ok(list) = serde_json::from_str::<Vec<TownDto>>(&cached)
             {
                 return Ok(list);
             }
 
-            let list = RegionService::new(self.context.app)
-                .get_towns(area_id)
-                .await?;
+            let list = self.regions.get_towns(area_id).await?;
             self.try_set_cache(&cache_key, &list).await;
 
             Ok(list)
@@ -273,16 +266,14 @@ mod webapi_impl {
         pub async fn get_region_all(&self) -> Result<Vec<RegionDto>, AppError> {
             const CACHE_KEY: &str = "region:all";
 
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Some(cached) = cache.get_string(CACHE_KEY).await?
                 && let Ok(list) = serde_json::from_str::<Vec<RegionDto>>(&cached)
             {
                 return Ok(list);
             }
 
-            let list = RegionService::new(self.context.app)
-                .get_region_all()
-                .await?;
+            let list = self.regions.get_region_all().await?;
             self.try_set_cache(CACHE_KEY, &list).await;
 
             Ok(list)
@@ -290,7 +281,7 @@ mod webapi_impl {
 
         /// 尝试将列表写入缓存
         async fn try_set_cache<T: serde::Serialize>(&self, key: &str, value: &T) {
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Ok(serialized) = serde_json::to_string(value)
             {
                 let _ = cache

@@ -8,12 +8,13 @@
 | --- | --- |
 | DTO、请求和返回模型 | `application_model` |
 | 业务服务 trait | `application_interface::services` |
-| 运行上下文 | `application_runtime` |
 | 用例实现 | `application_service*` |
 | 实体、关系与模块身份 | 所属仓储 crate |
 | 具体实现与资源注册 | `presentation/*` |
 
 业务契约使用模型和通用类型作为参数，不把数据库实体或 HTTP 状态传给调用方。文件、邮件、短信等提供商契约由各自基础设施组件提供。
+
+宿主在创建应用服务时传入所需资源。短信服务接收 `SendSmsService::new(sender)`；地区查询接收 `RegionService::with_connection(read_db)`。用户身份随需要身份的方法传入，共享连接与提供商继续由宿主持有。
 
 ## WebAPI 服务注册
 
@@ -67,7 +68,7 @@ read_connection = "postgres://reader:password@db-reader/business"
 1. 在所属仓储中声明模块类型、实体和迁移。
 2. 在入口读取并校验 `database.modules.<名称>`。
 3. 使用 `ModuleDatabase::<M>::connect_managed(write_options, read_options, cleanup)` 创建连接并登记清理。
-4. 注册到 `DatabaseModules`，再为应用服务创建对应上下文。
+4. 注册到 `DatabaseModules`，将服务需要的读连接或写连接传给构造函数。
 5. WebAPI 可通过 `build_resources_with_modules` 传入额外模块；TaskService 通过 `TaskServiceDatabases::for_module::<M>` 选择队列目标。
 
 配置本身不会自动加载新模块。各模块连接参与宿主健康检查；日志和事件连接单独配置。

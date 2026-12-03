@@ -1,5 +1,9 @@
+use distributed_cache::DistributedCache;
+use distributed_lock::DistributedLock;
+use http_client::HttpClientFactory;
 use repository::extensions::SoftDeleteEntityExt;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use std::{collections::HashMap, future::Future, time::Duration};
 
 use super::{
@@ -17,7 +21,6 @@ use serde_json::json;
 
 use application_interface::error::AppError;
 use application_model::pay::models::{WxPayAppDto, WxPayJsapiDto};
-use application_runtime::context::PayContext;
 
 /// 支付能力应用服务实现
 ///
@@ -33,21 +36,33 @@ const WX_PAY_CREATE_CACHE_TTL_SECONDS: u64 = 6480;
 
 /// 支付模块应用服务
 pub struct PayService<'a> {
-    /// 支付模块上下文
-    context: PayContext<'a>,
+    db: &'a DatabaseConnection,
+    cache: &'a dyn DistributedCache,
+    distributed_lock: &'a dyn DistributedLock,
+    http_client_factory: &'a HttpClientFactory,
 }
 
 impl<'a> PayService<'a> {
     /// 创建支付模块应用服务
-    pub fn new(context: PayContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        cache: &'a dyn DistributedCache,
+        distributed_lock: &'a dyn DistributedLock,
+        http_client_factory: &'a HttpClientFactory,
+    ) -> Self {
+        Self {
+            db,
+            cache,
+            distributed_lock,
+            http_client_factory,
+        }
     }
 
     fn wx_client(&self) -> WxClient<'_> {
         WxClient {
-            http: self.context.http_client_factory.client(),
-            cache: self.context.cache,
-            lock: self.context.distributed_lock,
+            http: self.http_client_factory.client(),
+            cache: self.cache,
+            lock: self.distributed_lock,
         }
     }
 
@@ -57,7 +72,7 @@ impl<'a> PayService<'a> {
         T: DeserializeOwned,
     {
         // 对象缓存扩展将读取和反序列化失败视为未命中，不删除原缓存。
-        let value = self.context.cache.get_string(key).await.ok().flatten()?;
+        let value = self.cache.get_string(key).await.ok().flatten()?;
         common::json_helper::json_to_object(&value).ok()
     }
 
@@ -68,7 +83,6 @@ impl<'a> PayService<'a> {
     {
         if let Ok(serialized) = serde_json::to_string(value) {
             let _ = self
-                .context
                 .cache
                 .set_string_with_options(key, &serialized, CacheEntryOptions::relative(ttl))
                 .await;
@@ -114,15 +128,14 @@ impl<'a> PayService<'a> {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<Option<String>, AppError>>,
     {
-        let cached = self.context.cache.get_string(cache_key).await?;
+        let cached = self.cache.get_string(cache_key).await?;
         if cached.is_some() {
             return Ok(cached);
         }
 
         let result = producer().await?;
         if let Some(value) = &result {
-            self.context
-                .cache
+            self.cache
                 .set_string_with_options(cache_key, value, CacheEntryOptions::relative(ttl))
                 .await?;
         }
@@ -136,7 +149,7 @@ impl<'a> PayService<'a> {
         let rows = order::Entity::find_active()
             .filter(order::Column::OrderNo.eq(order_no))
             .limit(2)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
         unique(rows)
@@ -164,7 +177,7 @@ impl<'a> PayService<'a> {
     ) -> Result<Vec<app_setting::Model>, AppError> {
         let rows = app_setting::Entity::find_active()
             .filter(app_setting::Column::Module.is_in(modules.iter().copied()))
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
         let mut matches = rows
@@ -300,7 +313,7 @@ impl<'a> PayService<'a> {
         });
 
         let response = alipay::execute_alipay_api(
-            self.context.http_client_factory.client(),
+            self.http_client_factory.client(),
             &settings,
             "alipay.trade.create",
             biz_content,
@@ -353,7 +366,7 @@ impl<'a> PayService<'a> {
             .filter(user_bind_external::Column::AppName.eq(ALIPAY_MINI_APP_MODULE))
             .filter(user_bind_external::Column::AppId.eq(app_id))
             .limit(2)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
         Ok(unique(rows)?
@@ -534,7 +547,6 @@ impl<'a> PayService<'a> {
         } = notice;
         let transaction = transaction_id.as_str();
         let guard = self
-            .context
             .distributed_lock
             .lock(&format!("Payment:Order:{order_no}"), Duration::ZERO, 1)
             .await?;
@@ -569,12 +581,12 @@ impl<'a> PayService<'a> {
             active.pay_time = Set(Some(paid_at.into()));
             active.pay_type = Set(channel.into());
             active.state = Set("已支付".into());
-            match active.update_versioned(self.context.db).await {
+            match active.update_versioned(self.db).await {
                 Ok(_) => Ok(true),
                 Err(sea_orm::DbErr::RecordNotUpdated) => {
                     let current = order::Entity::find_active()
                         .filter(order::Column::Id.eq(id))
-                        .one(self.context.db)
+                        .one(self.db)
                         .await
                         .map_err(to_app_error)?;
                     if current.as_ref().is_some_and(same) {

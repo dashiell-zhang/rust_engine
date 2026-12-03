@@ -1,22 +1,23 @@
-use application_runtime::context::AppContext;
 use chrono::Utc;
 use common::app_error::AppError;
+use identifier_generator::IdentifierGenerator;
 use repository::{extensions::SoftDeleteEntityExt, function_route};
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use sea_orm::{ActiveValue::Set, ColumnTrait, IntoActiveModel, QueryFilter, TransactionTrait};
 
 pub use application_model::authorize::models::PermissionRouteSyncItem;
 
 /// 权限路由应用服务
 pub struct PermissionRouteService<'a> {
-    /// 应用层上下文
-    context: AppContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
 }
 
 impl<'a> PermissionRouteService<'a> {
     /// 创建权限路由应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { context }
+    pub fn new(db: &'a DatabaseConnection, id_generator: &'a IdentifierGenerator) -> Self {
+        Self { db, id_generator }
     }
 
     /// 同步当前模块的有效路由；与源 SaveChanges 一样将整批写入作为一个提交单元。
@@ -32,11 +33,10 @@ impl<'a> PermissionRouteService<'a> {
         // 源 EF 查询遵守软删除过滤；重新出现的路径创建新记录，不恢复旧功能绑定。
         let existing_routes = function_route::Entity::find_active()
             .filter(function_route::Column::Module.eq(module_name))
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("权限路由读取失败: {error}")))?;
         let transaction = self
-            .context
             .db
             .begin()
             .await
@@ -72,7 +72,7 @@ impl<'a> PermissionRouteService<'a> {
                     .await
                     .map_err(|error| AppError::internal(format!("权限路由更新失败: {error}")))?;
             } else {
-                let route_id = self.context.id_generator.get_id().await.map_err(|error| {
+                let route_id = self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成权限路由主键失败: {error}"))
                 })?;
                 function_route::ActiveModel {

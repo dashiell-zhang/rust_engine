@@ -1,16 +1,19 @@
 use chrono::Utc;
+use distributed_lock::DistributedLock;
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository::{llm_app, llm_model};
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use sea_orm::{
     ColumnTrait, ExprTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Set,
 };
 
 use application_interface::error::AppError;
+use application_model::shared::current_user::CurrentUser;
 use application_model::shared::models::page_offset;
 use application_model::user::models::PageListDto;
-use application_runtime::context::{CurrentUser, LlmModelContext};
 
 use super::models::{
     EditLlmModelDto, LlmModelDto, LlmModelPageListDto, LlmModelPageRequest, LlmModelSelectDto,
@@ -18,14 +21,23 @@ use super::models::{
 
 /// LLM 模型配置服务
 pub struct LlmModelService<'a> {
-    /// 应用层上下文
-    context: LlmModelContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    distributed_lock: &'a dyn DistributedLock,
 }
 
 impl<'a> LlmModelService<'a> {
     /// 创建 LLM 模型配置服务
-    pub fn new(context: LlmModelContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        distributed_lock: &'a dyn DistributedLock,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            distributed_lock,
+        }
     }
 
     /// 获取 LLM 模型配置分页列表
@@ -54,11 +66,7 @@ impl<'a> LlmModelService<'a> {
             query = query.filter(llm_model::Column::IsEnable.eq(is_enable));
         }
 
-        let total = query
-            .clone()
-            .count(self.context.app.db)
-            .await
-            .map_err(to_app_error)?;
+        let total = query.clone().count(self.db).await.map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
         if skip >= total {
@@ -71,7 +79,7 @@ impl<'a> LlmModelService<'a> {
         let list = query
             .order_by_desc(llm_model::Column::Id)
             .signed_page(skip, params.page_size)
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?
             .into_iter()
@@ -90,7 +98,7 @@ impl<'a> LlmModelService<'a> {
             .filter(llm_model::Column::IsEnable.eq(true))
             .not_deleted(llm_model::Column::DeleteTime)
             .order_by_asc(llm_model::Column::Name)
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)
             .map(|items| {
@@ -116,7 +124,6 @@ impl<'a> LlmModelService<'a> {
 
         let name = dto.name.trim().to_string();
         let name_lock = self
-            .context
             .distributed_lock
             .try_lock(
                 &format!("llm:model:name:{name}"),
@@ -126,15 +133,12 @@ impl<'a> LlmModelService<'a> {
             .await?
             .ok_or_else(|| AppError::bad_request("当前模型名称正在处理中，请稍后重试"))?;
         let result = async {
-            ensure_name_unique(self.context.app.db, &name, None).await?;
+            ensure_name_unique(self.db, &name, None).await?;
 
-            let id = self
-                .context
-                .app
-                .id_generator
-                .get_id()
-                .await
-                .map_err(|error| AppError::internal(format!("生成 LLM 模型主键失败: {error}")))?;
+            let id =
+                self.id_generator.get_id().await.map_err(|error| {
+                    AppError::internal(format!("生成 LLM 模型主键失败: {error}"))
+                })?;
 
             let model = llm_model::ActiveModel {
                 row_version: Default::default(),
@@ -155,7 +159,7 @@ impl<'a> LlmModelService<'a> {
             };
 
             model
-                .insert_versioned(self.context.app.db)
+                .insert_versioned(self.db)
                 .await
                 .map_err(|e| AppError::internal(format!("创建 LLM 模型配置失败: {e}")))?;
 
@@ -177,7 +181,6 @@ impl<'a> LlmModelService<'a> {
 
         let name = dto.name.trim().to_string();
         let name_lock = self
-            .context
             .distributed_lock
             .try_lock(
                 &format!("llm:model:name:{name}"),
@@ -188,7 +191,6 @@ impl<'a> LlmModelService<'a> {
             .ok_or_else(|| AppError::bad_request("当前模型名称正在处理中，请稍后重试"))?;
         let result = async {
             let model_lock = self
-                .context
                 .distributed_lock
                 .try_lock(&format!("llm:model:id:{id}"), std::time::Duration::ZERO, 1)
                 .await?
@@ -197,7 +199,7 @@ impl<'a> LlmModelService<'a> {
                 let model = llm_model::Entity::find()
                     .filter(llm_model::Column::Id.eq(id))
                     .not_deleted(llm_model::Column::DeleteTime)
-                    .one(self.context.app.db)
+                    .one(self.db)
                     .await
                     .map_err(to_app_error)?;
 
@@ -209,14 +211,14 @@ impl<'a> LlmModelService<'a> {
                     &model.row_version,
                     dto.row_version,
                 )?;
-                ensure_name_unique(self.context.app.db, &name, Some(id)).await?;
+                ensure_name_unique(self.db, &name, Some(id)).await?;
 
                 if model.is_enable && !dto.is_enable {
                     let enabled_app_count = llm_app::Entity::find()
                         .filter(llm_app::Column::LlmModelId.eq(id))
                         .filter(llm_app::Column::IsEnable.eq(true))
                         .not_deleted(llm_app::Column::DeleteTime)
-                        .count(self.context.app.db)
+                        .count(self.db)
                         .await
                         .map_err(to_app_error)?;
 
@@ -233,7 +235,7 @@ impl<'a> LlmModelService<'a> {
                     && llm_app::Entity::find()
                         .filter(llm_app::Column::LlmModelId.eq(id))
                         .not_deleted(llm_app::Column::DeleteTime)
-                        .count(self.context.app.db)
+                        .count(self.db)
                         .await
                         .map_err(to_app_error)?
                         > 0
@@ -269,7 +271,7 @@ impl<'a> LlmModelService<'a> {
                 active.update_user_id = Set(Some(current_user.user_id));
 
                 active
-                    .update_versioned(self.context.app.db)
+                    .update_versioned(self.db)
                     .await
                     .map_err(repository_core::versioned::write_error)?;
 
@@ -291,7 +293,6 @@ impl<'a> LlmModelService<'a> {
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
         let model_lock = self
-            .context
             .distributed_lock
             .try_lock(&format!("llm:model:id:{id}"), std::time::Duration::ZERO, 1)
             .await?
@@ -300,7 +301,7 @@ impl<'a> LlmModelService<'a> {
             let model = llm_model::Entity::find()
                 .filter(llm_model::Column::Id.eq(id))
                 .not_deleted(llm_model::Column::DeleteTime)
-                .one(self.context.app.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?;
 
@@ -311,7 +312,7 @@ impl<'a> LlmModelService<'a> {
             let app_count = llm_app::Entity::find()
                 .filter(llm_app::Column::LlmModelId.eq(id))
                 .not_deleted(llm_app::Column::DeleteTime)
-                .count(self.context.app.db)
+                .count(self.db)
                 .await
                 .map_err(to_app_error)?;
 
@@ -324,7 +325,7 @@ impl<'a> LlmModelService<'a> {
             active.delete_user_id = Set(Some(current_user.user_id));
 
             active
-                .update_versioned(self.context.app.db)
+                .update_versioned(self.db)
                 .await
                 .map_err(repository_core::versioned::write_error)?;
 

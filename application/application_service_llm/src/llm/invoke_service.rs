@@ -1,6 +1,10 @@
 use application_model::llm::decision::{LlmDecisionAnswerDto, LlmDecisionResponseDto};
 use application_model::llm::parameters::LlmParameters;
+use identifier_generator::IdentifierGenerator;
+use llm::LlmClientFactory;
+use llm::LlmModelConfigResolver;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 
 use chrono::Utc;
 use futures_util::{StreamExt, stream::BoxStream};
@@ -15,7 +19,6 @@ use application_interface::{
         AppLlmStreamChunk,
     },
 };
-use application_runtime::context::LlmContext;
 
 use super::{
     app_service::{render_template, validate_required_parameters},
@@ -25,17 +28,28 @@ use super::{
 /// LLM 运行时调用服务
 ///
 /// 按应用 Code 调用已配置模型
+#[derive(Clone, Copy)]
 pub struct LlmInvokeService<'a> {
-    /// 应用层上下文
-    context: LlmContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    client_factory: &'a dyn LlmClientFactory,
+    model_config_resolver: &'a dyn LlmModelConfigResolver,
 }
 
 impl<'a> LlmInvokeService<'a> {
     /// 创建 LLM 运行时调用服务
-    ///
-    /// 使用统一 LLM 上下文访问数据库和客户端工厂
-    pub fn new(context: LlmContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        client_factory: &'a dyn LlmClientFactory,
+        model_config_resolver: &'a dyn LlmModelConfigResolver,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            client_factory,
+            model_config_resolver,
+        }
     }
 
     /// 按 LLM 应用 Code 调用对话接口
@@ -48,10 +62,8 @@ impl<'a> LlmInvokeService<'a> {
         create_user_id: Option<i64>,
     ) -> Result<AppLlmChatResponse, AppError> {
         let prepared = self.prepare_chat(code, parameters).await?;
-        let client = ModelConfigAppLlmClient::new(
-            prepared.model_config.clone(),
-            self.context.client_factory,
-        )?;
+        let client =
+            ModelConfigAppLlmClient::new(prepared.model_config.clone(), self.client_factory)?;
         let response = client.chat(prepared.request).await?;
 
         let assistant_content = response
@@ -98,13 +110,11 @@ impl<'a> LlmInvokeService<'a> {
     ) -> Result<BoxStream<'a, Result<AppLlmStreamChunk, AppError>>, AppError> {
         let code = code.to_owned();
         // 复制轻量上下文用于流结束后异步保存会话记录
-        let service = Self {
-            context: self.context,
-        };
+        let service = *self;
 
         Ok(Box::pin(async_stream::try_stream! {
             let prepared = service.prepare_chat(&code, parameters).await?;
-            let client = ModelConfigAppLlmClient::new(prepared.model_config.clone(), service.context.client_factory)?;
+            let client = ModelConfigAppLlmClient::new(prepared.model_config.clone(), service.client_factory)?;
 
             let mut assistant_content = String::new();
             let mut is_completed = false;
@@ -145,13 +155,12 @@ impl<'a> LlmInvokeService<'a> {
             .filter(llm_app::Column::Code.eq(code))
             .filter(llm_app::Column::IsEnable.eq(true))
             .not_deleted(llm_app::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|e| AppError::internal(format!("读取 LLM 应用配置失败: {e}")))?
             .ok_or_else(|| AppError::internal(format!("LLM app not found or disabled: {code}")))?;
 
         let model_config = self
-            .context
             .model_config_resolver
             .get_config(app.llm_model_id)
             .await?
@@ -184,7 +193,6 @@ impl<'a> LlmInvokeService<'a> {
             Some(&parameters),
         )?;
         let client = self
-            .context
             .client_factory
             .create_decision_client(config)
             .map_err(|e| AppError::internal(e.to_string()))?;
@@ -236,7 +244,7 @@ impl<'a> LlmInvokeService<'a> {
         assistant_content: String,
         create_user_id: Option<i64>,
     ) {
-        let Ok(conversation_id) = self.context.app.id_generator.get_id().await else {
+        let Ok(conversation_id) = self.id_generator.get_id().await else {
             tracing::error!(target: "llm.invoke", llm_app_id, "生成对话记录 ID 失败，跳过保存");
             return;
         };
@@ -253,7 +261,7 @@ impl<'a> LlmInvokeService<'a> {
             create_time: Set(Utc::now().into()),
             delete_time: Set(None),
         }
-        .insert_versioned(self.context.app.db)
+        .insert_versioned(self.db)
         .await;
 
         if let Err(error) = result {

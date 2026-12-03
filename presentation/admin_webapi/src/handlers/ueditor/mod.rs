@@ -1,5 +1,5 @@
 use application_model::file::models::UploadFileDto;
-use application_runtime::context::CurrentUser;
+use application_model::shared::current_user::CurrentUser;
 use axum::{
     extract::{Request, State},
     response::{IntoResponse, Response},

@@ -9,24 +9,33 @@ use crate::write_support::{
 };
 use application_interface::error::AppError;
 use application_model::events::TASK_SETTING_CHANGED;
-use application_runtime::context::{AppContext, CurrentUser, TaskCenterContext};
+use application_model::shared::current_user::CurrentUser;
 use chrono::Utc;
+use event_bus::EventPublisher;
+use identifier_generator::IdentifierGenerator;
 use queue_task_database::{
     NewQueueTask, NewScheduleTask, QueueTaskManagement, QueueTaskProducer, QueueTaskQuery,
     TaskSettingUpdate, queue_task, queue_task::QueueTaskStatus, task_setting,
 };
+use sea_orm::DatabaseConnection;
 use serde_json::{Value, json};
 
 /// 任务中心只负责业务 DTO 和审计装配，管理规则由通用任务组件实现。
 pub struct TaskCenterService<'a> {
-    context: AppContext<'a>,
-    event_publisher: &'a event_bus::EventPublisher,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    event_publisher: &'a EventPublisher,
 }
 impl<'a> TaskCenterService<'a> {
-    pub fn new(context: TaskCenterContext<'a>) -> Self {
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        event_publisher: &'a EventPublisher,
+    ) -> Self {
         Self {
-            context: context.app,
-            event_publisher: context.event_publisher,
+            db,
+            id_generator,
+            event_publisher,
         }
     }
 
@@ -36,7 +45,7 @@ impl<'a> TaskCenterService<'a> {
         }
     }
     fn management(&self) -> QueueTaskManagement<'_> {
-        QueueTaskManagement::new(self.context.db, self.context.id_generator)
+        QueueTaskManagement::new(self.db, self.id_generator)
     }
 
     pub async fn get_task_setting_list(
@@ -67,7 +76,7 @@ impl<'a> TaskCenterService<'a> {
         dto: EditTaskSettingDto,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = begin_transaction(self.db).await?;
         let change = self
             .management()
             .update_setting_in_transaction(
@@ -87,7 +96,7 @@ impl<'a> TaskCenterService<'a> {
         if change.before != change.after {
             write_data_update_log_with_connection(
                 &tx,
-                self.context.id_generator,
+                self.id_generator,
                 "TaskSetting",
                 id,
                 "update",
@@ -114,7 +123,7 @@ impl<'a> TaskCenterService<'a> {
         dto: CreateScheduleTaskDto,
         current_user: &CurrentUser,
     ) -> Result<String, AppError> {
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = begin_transaction(self.db).await?;
         let model = self
             .management()
             .create_schedule_in_transaction(
@@ -131,7 +140,7 @@ impl<'a> TaskCenterService<'a> {
             .await?;
         write_data_update_log_with_connection(
             &tx,
-            self.context.id_generator,
+            self.id_generator,
             "TaskSetting",
             model.id,
             "create",
@@ -150,14 +159,14 @@ impl<'a> TaskCenterService<'a> {
         id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = begin_transaction(self.db).await?;
         let change = self
             .management()
             .delete_setting_in_transaction(&tx, id, current_user.user_id)
             .await?;
         write_data_update_log_with_connection(
             &tx,
-            self.context.id_generator,
+            self.id_generator,
             "TaskSetting",
             id,
             "delete",
@@ -204,7 +213,7 @@ impl<'a> TaskCenterService<'a> {
         dto: CreateQueueTaskDto,
     ) -> Result<String, AppError> {
         validate_create_queue_task(&dto)?;
-        QueueTaskProducer::new(self.context.db, self.context.id_generator)
+        QueueTaskProducer::new(self.db, self.id_generator)
             .create(tx, queue_request(dto))
             .await
             .map(|id| id.to_string())
@@ -215,7 +224,7 @@ impl<'a> TaskCenterService<'a> {
         &self,
         dto: CreateQueueTaskDto,
     ) -> Result<String, AppError> {
-        create_queue_task_single(self.context, dto).await
+        create_queue_task_single(self.db, self.id_generator, dto).await
     }
 
     pub async fn retry_queue_task(&self, id: i64) -> Result<bool, AppError> {
@@ -225,11 +234,12 @@ impl<'a> TaskCenterService<'a> {
 }
 
 pub(crate) async fn create_queue_task_single(
-    context: AppContext<'_>,
+    db: &sea_orm::DatabaseConnection,
+    id_generator: &identifier_generator::IdentifierGenerator,
     dto: CreateQueueTaskDto,
 ) -> Result<String, AppError> {
     validate_create_queue_task(&dto)?;
-    QueueTaskProducer::new(context.db, context.id_generator)
+    QueueTaskProducer::new(db, id_generator)
         .create_single(queue_request(dto))
         .await
         .map(|id| id.to_string())

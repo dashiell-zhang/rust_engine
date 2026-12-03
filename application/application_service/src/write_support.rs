@@ -11,7 +11,7 @@ use sea_orm::{
 use serde_json::Value;
 
 use application_interface::error::AppError;
-use application_runtime::context::{AppContext, CurrentUser};
+use application_model::shared::current_user::CurrentUser;
 use common::identifier_generator::IdentifierGenerator;
 
 pub use application_model::shared::models::page_offset;
@@ -101,30 +101,6 @@ pub fn apply_soft_delete_audit_fields(
     *delete_time = Set(Some(now));
     *delete_user_id = Set(Some(current_user.user_id));
     now
-}
-
-/// 创建写操作审计日志
-/// 日志写入失败时不影响主业务成功
-pub async fn write_data_update_log(
-    context: AppContext<'_>,
-    table_name: &str,
-    table_id: i64,
-    operation: &str,
-    before: Option<Value>,
-    after: Option<Value>,
-    current_user: Option<&CurrentUser>,
-) -> Result<(), AppError> {
-    write_data_update_log_with_connection(
-        context.db,
-        context.id_generator,
-        table_name,
-        table_id,
-        operation,
-        before,
-        after,
-        current_user,
-    )
-    .await
 }
 
 /// 使用指定连接创建写操作审计日志

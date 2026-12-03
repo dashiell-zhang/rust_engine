@@ -1,12 +1,16 @@
 use common::img_helper;
 use common::io_helper::{self, TemporaryFileGuard};
+use file_storage::AppFileStorage;
+use http_client::HttpClientFactory;
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use application_interface::error::AppError;
-use application_runtime::context::{CurrentUser, FileContext};
+use application_model::shared::current_user::CurrentUser;
 use chrono::{TimeDelta, Utc};
 use common::io_helper::file_length_to_string;
 use repository::file;
@@ -22,7 +26,8 @@ use super::models::{
     UploadFileDto,
 };
 use crate::write_support::{
-    apply_soft_delete_audit_fields, build_create_audit_fields, write_data_update_log,
+    apply_soft_delete_audit_fields, build_create_audit_fields,
+    write_data_update_log_with_connection,
 };
 
 #[derive(DerivePartialModel)]
@@ -39,14 +44,32 @@ struct FileListRow {
 
 /// 文件应用服务
 pub struct FileService<'a> {
-    /// 文件模块上下文
-    context: FileContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    file_storage: Option<&'a dyn AppFileStorage>,
+    http_client_factory: &'a HttpClientFactory,
+    root_path: &'a str,
+    public_base_url: &'a str,
 }
 
 impl<'a> FileService<'a> {
     /// 创建文件应用服务
-    pub fn new(context: FileContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        file_storage: Option<&'a dyn AppFileStorage>,
+        http_client_factory: &'a HttpClientFactory,
+        root_path: &'a str,
+        public_base_url: &'a str,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            file_storage,
+            http_client_factory,
+            root_path,
+            public_base_url,
+        }
     }
 
     /// 上传文件
@@ -71,15 +94,13 @@ impl<'a> FileService<'a> {
             utc_now.format("%m"),
             utc_now.format("%d")
         );
-        let folder_path = Path::new(self.context.root_path).join(&base_path);
+        let folder_path = Path::new(self.root_path).join(&base_path);
 
         fs::create_dir_all(&folder_path)
             .await
             .map_err(|error| AppError::internal(format!("创建文件目录失败: {error}")))?;
 
         let file_id = self
-            .context
-            .app
             .id_generator
             .get_id()
             .await
@@ -89,7 +110,7 @@ impl<'a> FileService<'a> {
         let file_path = folder_path.join(&storage_file_name);
 
         let mut staging_file = move_file(&dto.temp_file_path, &file_path).await?;
-        if self.context.file_storage.is_none() {
+        if self.file_storage.is_none() {
             staging_file.preserve();
         }
 
@@ -98,7 +119,7 @@ impl<'a> FileService<'a> {
             .map_err(|error| AppError::internal(format!("读取文件信息失败: {error}")))?
             .len() as i64;
 
-        if let Some(file_storage) = self.context.file_storage {
+        if let Some(file_storage) = self.file_storage {
             let is_success = file_storage
                 .file_upload(
                     file_path
@@ -118,8 +139,6 @@ impl<'a> FileService<'a> {
 
         // 存储对象名与文件记录分别发号，保持独立身份。
         let file_id = self
-            .context
-            .app
             .id_generator
             .get_id()
             .await
@@ -144,10 +163,10 @@ impl<'a> FileService<'a> {
             length: Set(file_length),
             is_public_read: Set(dto.is_public_read),
         }
-        .insert_versioned(self.context.app.db)
+        .insert_versioned(self.db)
         .await;
         if let Err(error) = inserted {
-            if self.context.file_storage.is_none()
+            if self.file_storage.is_none()
                 && metadata_rejected(&error)
                 && let Err(cleanup) = fs::remove_file(&file_path).await
             {
@@ -156,8 +175,9 @@ impl<'a> FileService<'a> {
             return Err(AppError::internal(format!("写入文件记录失败: {error}")));
         }
 
-        write_data_update_log(
-            self.context.app,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "File",
             file_id,
             "create",
@@ -197,7 +217,7 @@ impl<'a> FileService<'a> {
 
         query
             .into_partial_model::<FileListRow>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("查询文件列表失败: {error}")))?
             .into_iter()
@@ -219,7 +239,7 @@ impl<'a> FileService<'a> {
         let rows = file_list_query(business, Some(sign))
             .filter(file::Column::TableId.is_in(keys.iter().copied()))
             .into_partial_model::<FileListRow>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("查询文件列表失败: {error}")))?;
 
@@ -265,7 +285,7 @@ impl<'a> FileService<'a> {
         removed_cover_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let tx = crate::write_support::begin_transaction(self.db).await?;
         let affected = self
             .sync_cover_files_with_connection(
                 &tx,
@@ -356,7 +376,7 @@ impl<'a> FileService<'a> {
         referenced_file_ids: &[i64],
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let tx = crate::write_support::begin_transaction(self.db).await?;
         let affected = self
             .sync_content_files_with_connection(
                 &tx,
@@ -458,7 +478,7 @@ impl<'a> FileService<'a> {
         business_id: i64,
         current_user: &CurrentUser,
     ) -> Result<u64, AppError> {
-        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let tx = crate::write_support::begin_transaction(self.db).await?;
         let affected = self
             .soft_delete_business_files_with_connection(&tx, business, business_id, current_user)
             .await?;
@@ -518,7 +538,7 @@ impl<'a> FileService<'a> {
             .select_only()
             .columns([file::Column::Path, file::Column::IsPublicRead])
             .into_tuple::<(String, bool)>()
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("查询文件失败: {error}")))?
             .ok_or_else(|| AppError::bad_request("通过指定的文件ID未找到任何文件"))?;
@@ -531,13 +551,13 @@ impl<'a> FileService<'a> {
         is_public_read: bool,
         is_inline: bool,
     ) -> Result<String, AppError> {
-        let file_storage = match self.context.file_storage {
+        let file_storage = match self.file_storage {
             Some(storage) if !is_public_read => storage,
-            _ if self.context.public_base_url.is_empty() => return Ok(path.to_owned()),
+            _ if self.public_base_url.is_empty() => return Ok(path.to_owned()),
             _ => {
                 return Ok(format!(
                     "{}/{}",
-                    self.context.public_base_url.trim_end_matches('/'),
+                    self.public_base_url.trim_end_matches('/'),
                     path.trim_start_matches('/')
                 ));
             }
@@ -575,14 +595,14 @@ impl<'a> FileService<'a> {
     ) -> Result<FileLocalContentDto, AppError> {
         let model = self.get_file_model(file_id).await?;
         if !model.is_public_read {
-            if self.context.file_storage.is_some() {
+            if self.file_storage.is_some() {
                 return Err(AppError::bad_request("通过指定的文件ID未找到任何文件"));
             }
             if !allow_private {
                 return Err(AppError::unauthorized("当前文件不允许匿名访问"));
             }
         }
-        let (local_path, download) = if let Some(storage) = self.context.file_storage {
+        let (local_path, download) = if let Some(storage) = self.file_storage {
             let dir = common::download_directory::DownloadDirectory::create()
                 .map_err(|error| AppError::internal(format!("创建下载目录失败: {error}")))?;
             let target = dir.path().join("content");
@@ -599,7 +619,7 @@ impl<'a> FileService<'a> {
             }
             (target, Some(dir))
         } else {
-            (Path::new(self.context.root_path).join(&model.path), None)
+            (Path::new(self.root_path).join(&model.path), None)
         };
         Ok(FileLocalContentDto {
             file_name: model.name,
@@ -638,7 +658,7 @@ impl<'a> FileService<'a> {
         current_user: &CurrentUser,
         stopping: &common::cancellation::CancellationToken,
     ) -> Result<String, AppError> {
-        let temp_dir = Path::new(self.context.root_path).join("temps");
+        let temp_dir = Path::new(self.root_path).join("temps");
         fs::create_dir_all(&temp_dir)
             .await
             .map_err(|error| AppError::internal(format!("创建临时目录失败: {error}")))?;
@@ -647,7 +667,7 @@ impl<'a> FileService<'a> {
             uuid::Uuid::new_v4(),
             io_helper::file_extension(&dto.file_name)
         );
-        let factory = self.context.http_client_factory;
+        let factory = self.http_client_factory;
         let path = stopping
             .run_until_cancelled(common::http_client_helper::download_file(
                 &factory.streaming_client(),
@@ -678,7 +698,7 @@ impl<'a> FileService<'a> {
     pub async fn delete_file(&self, id: i64, current_user: &CurrentUser) -> Result<bool, AppError> {
         let model = file::Entity::find_by_id(id)
             .not_deleted(file::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("查询文件失败: {error}")))?;
 
@@ -704,12 +724,13 @@ impl<'a> FileService<'a> {
         );
 
         active
-            .update_versioned(self.context.app.db)
+            .update_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("删除文件失败: {error}")))?;
 
-        write_data_update_log(
-            self.context.app,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "File",
             id,
             "delete",
@@ -729,7 +750,7 @@ impl<'a> FileService<'a> {
     async fn get_file_model(&self, file_id: i64) -> Result<file::Model, AppError> {
         let model = file::Entity::find_by_id(file_id)
             .not_deleted(file::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("查询文件失败: {error}")))?;
 
@@ -817,7 +838,6 @@ fn file_list_query(business: &str, sign: Option<&str>) -> sea_orm::Select<file::
 #[cfg(test)]
 mod tests {
     use super::*;
-    use application_runtime::context::AppContext;
     use common::identifier_generator::IdentifierGenerator;
     use sea_orm::{ConnectOptions, Database};
 
@@ -835,17 +855,7 @@ mod tests {
             user_id: 1,
             token_id: None,
         };
-        let service = FileService::new(FileContext {
-            app: AppContext {
-                db: &db,
-                id_generator: &generator,
-                current_user: Some(actor),
-            },
-            file_storage: None,
-            http_client_factory: &http,
-            root_path: "",
-            public_base_url: "",
-        });
+        let service = FileService::new(&db, &generator, None, &http, "", "");
 
         let result = service
             .sync_cover_files("article", 77, 88, &[], &actor)

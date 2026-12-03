@@ -112,10 +112,10 @@ default_factories! {
     Pay, pay, validate_business;
     Role, role, validate_business;
     File, file, validate_file_business;
-    User, user_webapi, validate_file_business;
+    User, user_webapi, validate_business;
     Article, article_webapi, validate_file_business;
-    Link, link_webapi, validate_file_business;
-    Site, site_webapi, validate_file_business;
+    Link, link_webapi, validate_business;
+    Site, site_webapi, validate_business;
 }
 #[cfg(feature = "llm")]
 default_factories! {

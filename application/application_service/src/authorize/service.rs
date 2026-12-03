@@ -1,5 +1,10 @@
 #![allow(clippy::collapsible_if)]
 
+use distributed_cache::DistributedCache;
+use distributed_lock::DistributedLock;
+use http_client::HttpClientFactory;
+use identifier_generator::IdentifierGenerator;
+use jwt_auth::EcJwtCodec;
 use repository_core::versioned::VersionedActiveModel;
 
 use async_recursion::async_recursion;
@@ -25,9 +30,10 @@ use std::collections::HashMap;
 
 use crate::{
     task_center::{models::CreateQueueTaskDto, service::create_queue_task_single},
-    write_support::{build_system_create_audit_fields, write_data_update_log},
+    write_support::{build_system_create_audit_fields, write_data_update_log_with_connection},
 };
 use application_interface::error::AppError;
+use application_model::shared::current_user::CurrentUser;
 use application_model::{
     authorize::models::{
         FunctionRouteDto, FunctionTreeDto, GetFunctionRouteListRequest, GetTokenBySmsRequest,
@@ -37,7 +43,6 @@ use application_model::{
     },
     message::models::SendSmsDto,
 };
-use application_runtime::context::{AuthorizeContext, CurrentUser};
 
 /// 模块类型
 const FUNCTION_TYPE_MODULE: i32 = 1;
@@ -90,20 +95,54 @@ fn function_list_query(
 
 /// 授权模块应用服务
 pub struct AuthorizeService<'a> {
-    /// 授权模块上下文
-    pub(super) context: AuthorizeContext<'a>,
+    pub(super) db: &'a DatabaseConnection,
+    pub(super) id_generator: &'a IdentifierGenerator,
+    cache: Option<&'a dyn DistributedCache>,
+    pub(super) authorize_lock: &'a dyn DistributedLock,
+    http_client_factory: &'a HttpClientFactory,
+    issuer: &'a str,
+    audience: &'a str,
+    expiry_seconds: i64,
+    jwt_codec: &'a EcJwtCodec,
+    /// 外层 None 表示 RSA 未配置，内层 None 表示配置中没有公钥。
+    rsa_public_key: Option<Option<&'a str>>,
 }
 
 impl<'a> AuthorizeService<'a> {
     /// 创建授权模块应用服务
-    pub fn new(context: AuthorizeContext<'a>) -> Self {
-        Self { context }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "显式列出授权服务使用的资源和令牌设置"
+    )]
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        cache: Option<&'a dyn DistributedCache>,
+        authorize_lock: &'a dyn DistributedLock,
+        http_client_factory: &'a HttpClientFactory,
+        issuer: &'a str,
+        audience: &'a str,
+        expiry_seconds: i64,
+        jwt_codec: &'a EcJwtCodec,
+        rsa_public_key: Option<Option<&'a str>>,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            cache,
+            authorize_lock,
+            http_client_factory,
+            issuer,
+            audience,
+            expiry_seconds,
+            jwt_codec,
+            rsa_public_key,
+        }
     }
 
     /// 按配置原样返回 RSA 公钥，不使用 JWT 公钥或派生私钥内容作为回退。
     pub fn get_public_key(&self) -> Result<Option<String>, AppError> {
-        self.context
-            .rsa_public_key
+        self.rsa_public_key
             .map(|key| key.map(str::to_owned))
             .ok_or_else(|| AppError::bad_request("RSA公钥加载异常"))
     }
@@ -182,7 +221,7 @@ impl<'a> AuthorizeService<'a> {
         let user_models = user::Entity::find()
             .filter(user::Column::UserName.eq(&request.user_name))
             .not_deleted(user::Column::DeleteTime)
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("用户查询失败: {error}")))?;
 
@@ -210,7 +249,6 @@ impl<'a> AuthorizeService<'a> {
         self.verify_phone_code(&phone, &request.verify_code).await?;
 
         let phone_lock = self
-            .context
             .authorize_lock
             .lock(
                 &crate::write_support::phone_lock_key(&phone),
@@ -222,7 +260,7 @@ impl<'a> AuthorizeService<'a> {
         let existing_user = user::Entity::find()
             .filter(user::Column::Phone.eq(&phone))
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("用户查询失败: {error}")))?;
 
@@ -230,15 +268,9 @@ impl<'a> AuthorizeService<'a> {
             existing_user.id
         } else {
             // 短信首登时自动补齐一条最小可用用户记录
-            let user_id = self
-                .context
-                .app
-                .id_generator
-                .get_id()
-                .await
-                .map_err(|error| {
-                    AppError::internal(format!("生成短信登录用户主键失败: {error}"))
-                })?;
+            let user_id = self.id_generator.get_id().await.map_err(|error| {
+                AppError::internal(format!("生成短信登录用户主键失败: {error}"))
+            })?;
             let audit_fields = build_system_create_audit_fields();
             let user_name = uuid::Uuid::new_v4().to_string();
             let display_name = format!("{}手机短信新用户", Utc::now().format("%m/%d/%Y %H:%M:%S"));
@@ -262,7 +294,7 @@ impl<'a> AuthorizeService<'a> {
                 update_user_id: Set(None),
                 delete_user_id: Set(None),
             }
-            .insert_versioned(self.context.app.db)
+            .insert_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("短信登录用户创建失败: {error}")))?;
 
@@ -288,7 +320,6 @@ impl<'a> AuthorizeService<'a> {
             user_id
         } else {
             let guard = self
-                .context
                 .authorize_lock
                 .lock(
                     &format!("GetTokenByWeiXinMiniAppCode{open_id}"),
@@ -361,7 +392,7 @@ impl<'a> AuthorizeService<'a> {
             None => query.filter(user_bind_external::Column::OpenId.is_null()),
         };
         Ok(query
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("微信绑定记录查询失败: {error}")))?
             .map(|bind| bind.user_id))
@@ -376,15 +407,11 @@ impl<'a> AuthorizeService<'a> {
         name: String,
     ) -> Result<i64, AppError> {
         let user_id = self
-            .context
-            .app
             .id_generator
             .get_id()
             .await
             .map_err(|error| AppError::internal(format!("生成微信用户主键失败: {error}")))?;
         let bind_id = self
-            .context
-            .app
             .id_generator
             .get_id()
             .await
@@ -392,7 +419,7 @@ impl<'a> AuthorizeService<'a> {
         let audit = build_system_create_audit_fields();
         let password =
             hash_password_pbkdf2_sha256(&uuid::Uuid::new_v4().to_string(), &user_id.to_string());
-        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let tx = crate::write_support::begin_transaction(self.db).await?;
         user::ActiveModel {
             row_version: Default::default(),
             id: Set(user_id),
@@ -441,7 +468,7 @@ impl<'a> AuthorizeService<'a> {
             .filter(app_setting::Column::Key.eq("AppId"))
             .filter(app_setting::Column::Value.eq(app_id))
             .not_deleted(app_setting::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("微信配置查询失败: {error}")))?
             .and_then(|setting| setting.group_id);
@@ -454,7 +481,7 @@ impl<'a> AuthorizeService<'a> {
             None => query.filter(app_setting::Column::GroupId.is_null()),
         };
         Ok(query
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("微信 AppSecret 查询失败: {error}")))?
             .map(|setting| setting.value))
@@ -467,7 +494,6 @@ impl<'a> AuthorizeService<'a> {
         error_message: &'static str,
     ) -> Result<String, AppError> {
         let response = self
-            .context
             .http_client_factory
             .client()
             .get(url)
@@ -548,14 +574,12 @@ impl<'a> AuthorizeService<'a> {
         Self::validate_send_sms_verify_code_request(&request)?;
 
         let cache = self
-            .context
             .cache
             .ok_or_else(|| AppError::internal("当前宿主未启用短信验证码缓存"))?;
         let phone = request.phone.trim().to_owned();
         let code_key = build_phone_verify_code_key(&phone);
         let validity = std::time::Duration::from_secs(300);
         let guard = self
-            .context
             .authorize_lock
             .lock(&code_key, validity, 1)
             .await
@@ -584,7 +608,8 @@ impl<'a> AuthorizeService<'a> {
             )
             .await?;
         let queued = create_queue_task_single(
-            self.context.app,
+            self.db,
+            self.id_generator,
             CreateQueueTaskDto {
                 name: "MessageTask.SendSMS".to_string(),
                 parameter: Some(payload),
@@ -597,7 +622,6 @@ impl<'a> AuthorizeService<'a> {
         .await;
         if let Err(error) = queued {
             if !self
-                .context
                 .authorize_lock
                 .renew(&guard, validity)
                 .await
@@ -625,7 +649,7 @@ impl<'a> AuthorizeService<'a> {
         Self::validate_update_password_by_sms_request(&request)?;
         let phone_user = user::Entity::find_by_id(current_user.user_id)
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("用户手机号查询失败: {error}")))?
             .ok_or_else(|| AppError::internal("用户手机号查询没有返回记录"))?;
@@ -634,11 +658,11 @@ impl<'a> AuthorizeService<'a> {
         // 验证码匹配后重新查询，对应源服务的第二次用户查询。
         let user_model = user::Entity::find_by_id(current_user.user_id)
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("用户信息查询失败: {error}")))?
             .ok_or_else(|| AppError::bad_request("账户不存在"))?;
-        let tx = crate::write_support::begin_transaction(self.context.app.db).await?;
+        let tx = crate::write_support::begin_transaction(self.db).await?;
         let tokens = user_token::Entity::find()
             .filter(user_token::Column::UserId.eq(current_user.user_id))
             .not_deleted(user_token::Column::DeleteTime)
@@ -668,7 +692,7 @@ impl<'a> AuthorizeService<'a> {
         Self::validate_update_password_by_old_password_request(&request)?;
         let user_model = user::Entity::find_by_id(current_user.user_id)
             .not_deleted(user::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("用户信息查询失败: {error}")))?
             .ok_or_else(|| AppError::bad_request("账户异常，请联系后台工作人员"))?;
@@ -680,7 +704,7 @@ impl<'a> AuthorizeService<'a> {
             return Err(AppError::bad_request("原始密码验证失败"));
         }
         save_user_password(
-            self.context.app.db,
+            self.db,
             user_model,
             current_user.user_id,
             &request.new_password,
@@ -696,8 +720,6 @@ impl<'a> AuthorizeService<'a> {
         last_token_id: Option<i64>,
     ) -> Result<i64, AppError> {
         let token_id = self
-            .context
-            .app
             .id_generator
             .get_id()
             .await
@@ -714,7 +736,7 @@ impl<'a> AuthorizeService<'a> {
         };
 
         user_token_active_model
-            .insert_versioned(self.context.app.db)
+            .insert_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("Token 记录保存失败: {error}")))?;
 
@@ -727,14 +749,14 @@ impl<'a> AuthorizeService<'a> {
         let claims = JwtClaims {
             token_id: token_id.to_string(),
             user_id: user_id.to_string(),
-            iss: self.context.issuer.to_string(),
-            aud: self.context.audience.to_string(),
+            iss: self.issuer.to_string(),
+            aud: self.audience.to_string(),
             iat: now.timestamp(),
-            exp: (now + Duration::seconds(self.context.expiry_seconds)).timestamp(),
+            exp: (now + Duration::seconds(self.expiry_seconds)).timestamp(),
             nbf: now.timestamp(),
         };
 
-        self.context.jwt_codec.sign(&claims)
+        self.jwt_codec.sign(&claims)
     }
 
     /// 根据用户 ID 生成 JWT Token
@@ -763,7 +785,6 @@ impl<'a> AuthorizeService<'a> {
             return Ok(None);
         }
         let Some(_renew_guard) = self
-            .context
             .authorize_lock
             .try_lock(
                 &format!("IssueNewToken{token_id}"),
@@ -775,7 +796,6 @@ impl<'a> AuthorizeService<'a> {
             return Ok(None);
         };
         let cache = self
-            .context
             .cache
             .ok_or_else(|| AppError::internal("当前宿主未启用续签缓存"))?;
         let cache_key = format!("{token_id}newToken");
@@ -784,7 +804,6 @@ impl<'a> AuthorizeService<'a> {
         }
         let token = self.get_token_by_user_id(user_id, Some(token_id)).await?;
         let cleanup_guard = self
-            .context
             .authorize_lock
             .try_lock("ClearExpireToken", std::time::Duration::ZERO, 1)
             .await?;
@@ -793,7 +812,7 @@ impl<'a> AuthorizeService<'a> {
             user_token::Entity::delete_many()
                 .filter(user_token::Column::CreateTime.lt(clear_time))
                 .filter(user_token::Column::DeleteTime.is_null())
-                .exec(self.context.app.db)
+                .exec(self.db)
                 .await
                 .map_err(|error| AppError::internal(format!("清理过期 Token 记录失败: {error}")))?;
         }
@@ -823,7 +842,7 @@ impl<'a> AuthorizeService<'a> {
             .filter(function_route::Column::Route.eq(route))
             .not_deleted(function_route::Column::DeleteTime)
             .into_tuple::<Option<i64>>()
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("路由权限信息查询失败: {error}")))?
             .flatten();
@@ -833,13 +852,13 @@ impl<'a> AuthorizeService<'a> {
             return Ok(true);
         };
 
-        let role_ids = active_role_ids(current_user.user_id, self.context.app.db).await?;
+        let role_ids = active_role_ids(current_user.user_id, self.db).await?;
         let grant = active_grants(current_user.user_id, role_ids)
             .select_only()
             .column(function_authorize::Column::Id)
             .filter(function_authorize::Column::FunctionId.eq(function_id))
             .into_tuple::<i64>()
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("权限数据查询失败: {error}")))?;
         Ok(grant.is_some())
@@ -851,10 +870,10 @@ impl<'a> AuthorizeService<'a> {
         current_user: CurrentUser,
         sign: Option<&str>,
     ) -> Result<HashMap<String, String>, AppError> {
-        let role_ids = active_role_ids(current_user.user_id, self.context.app.db).await?;
+        let role_ids = active_role_ids(current_user.user_id, self.db).await?;
         let rows = function_list_query(current_user.user_id, role_ids, sign)
             .into_tuple::<(String, String)>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("功能权限列表查询失败: {error}")))?;
 
@@ -894,7 +913,7 @@ impl<'a> AuthorizeService<'a> {
             .map(str::to_owned);
 
         let route_list = query
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("路由权限绑定列表查询失败: {error}")))?;
 
@@ -943,7 +962,7 @@ impl<'a> AuthorizeService<'a> {
 
             let function_model = function::Entity::find_by_id(function_id)
                 .not_deleted(function::Column::DeleteTime)
-                .one(self.context.app.db)
+                .one(self.db)
                 .await
                 .map_err(|error| AppError::internal(format!("功能信息查询失败: {error}")))?;
 
@@ -958,7 +977,7 @@ impl<'a> AuthorizeService<'a> {
 
         let route_model = function_route::Entity::find_by_id(request.route_id)
             .not_deleted(function_route::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(|error| AppError::internal(format!("路由权限信息查询失败: {error}")))?;
 
@@ -977,13 +996,14 @@ impl<'a> AuthorizeService<'a> {
         let mut active = route_model.into_active_model();
         active.function_id = Set(request.function_id);
         let updated_model = active
-            .update_versioned(self.context.app.db)
+            .update_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("路由权限绑定更新失败: {error}")))?;
 
         // 记录路由权限绑定关系变更
-        write_data_update_log(
-            self.context.app,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "FunctionRoute",
             updated_model.id,
             "set_function_route",
@@ -1004,14 +1024,14 @@ impl<'a> AuthorizeService<'a> {
 
     /// 获取功能树
     pub async fn get_function_tree(&self) -> Result<Vec<FunctionTreeDto>, AppError> {
-        load_function_tree(self.context.app.db, None, None)
+        load_function_tree(self.db, None, None)
             .await
             .map_err(|error| AppError::internal(error.to_string()))
     }
 
     /// 校验手机号验证码
     async fn verify_phone_code(&self, phone: &str, verify_code: &str) -> Result<(), AppError> {
-        let Some(cache) = self.context.cache else {
+        let Some(cache) = self.cache else {
             return Err(AppError::internal("当前宿主未启用缓存，无法校验短信验证码"));
         };
 
@@ -1048,7 +1068,7 @@ async fn save_user_password<C: ConnectionTrait + TransactionTrait>(
 
 /// 普通通知没有验证码期限；缓存不可用是可重试故障。
 pub async fn can_send_sms(
-    cache: &dyn distributed_cache::DistributedCache,
+    cache: &dyn DistributedCache,
     sms: &SendSmsDto,
 ) -> Result<bool, AppError> {
     let Some(deadline) = sms.verify_code_expires_at else {

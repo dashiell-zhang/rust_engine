@@ -1,8 +1,11 @@
 use chrono::Utc;
+use distributed_lock::DistributedLock;
 use distributed_lock::LockError;
+use identifier_generator::IdentifierGenerator;
 use repository::app_setting;
 use repository::extensions::SoftDeleteQueryExt;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use sea_orm::{
     ActiveValue::Set, ColumnTrait, IntoActiveModel, QueryFilter, QueryOrder, QuerySelect,
 };
@@ -11,7 +14,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use application_interface::error::AppError;
-use application_runtime::context::{AppSettingContext, CurrentUser};
+use application_model::shared::current_user::CurrentUser;
 
 use crate::write_support::{begin_transaction, write_data_update_log_with_connection};
 
@@ -22,14 +25,23 @@ use super::models::{
 
 /// 应用配置管理服务
 pub struct AppSettingService<'a> {
-    /// 应用层上下文
-    context: AppSettingContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    setting_lock: &'a dyn DistributedLock,
 }
 
 impl<'a> AppSettingService<'a> {
     /// 创建应用配置管理服务
-    pub fn new(context: AppSettingContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        setting_lock: &'a dyn DistributedLock,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            setting_lock,
+        }
     }
 
     /// 获取指定模块下的所有配置项
@@ -46,7 +58,7 @@ impl<'a> AppSettingService<'a> {
             .filter(app_setting::Column::Module.eq(query.module.trim()))
             .not_deleted(app_setting::Column::DeleteTime)
             .order_by_asc(app_setting::Column::Key)
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -71,7 +83,7 @@ impl<'a> AppSettingService<'a> {
             .filter(app_setting::Column::Module.eq(query.module.trim()))
             .filter(app_setting::Column::Key.eq(query.key.trim()))
             .not_deleted(app_setting::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -80,7 +92,7 @@ impl<'a> AppSettingService<'a> {
 
     /// 获取指定字典分组下的键值对列表
     pub async fn get_value_list(&self, group_id: i64) -> Result<HashMap<String, String>, AppError> {
-        read_value_list(self.context.app.db, group_id).await
+        read_value_list(self.db, group_id).await
     }
 
     /// 写入配置项，存在则更新值，不存在则创建
@@ -104,7 +116,6 @@ impl<'a> AppSettingService<'a> {
         let group_id = dto.group_id;
         let lock_key = build_setting_lock_key(&module, &key);
         let _lock_guard = self
-            .context
             .setting_lock
             .lock(&lock_key, Duration::from_secs(10), 1)
             .await
@@ -113,7 +124,7 @@ impl<'a> AppSettingService<'a> {
                 _ => AppError::from(error),
             })?;
 
-        let tx = begin_transaction(self.context.app.db).await?;
+        let tx = begin_transaction(self.db).await?;
         let existing = app_setting::Entity::find()
             .filter(app_setting::Column::Module.eq(module.as_str()))
             .filter(app_setting::Column::Key.eq(key.as_str()))
@@ -147,7 +158,7 @@ impl<'a> AppSettingService<'a> {
 
                 write_data_update_log_with_connection(
                     &tx,
-                    self.context.app.id_generator,
+                    self.id_generator,
                     "AppSetting",
                     updated.id,
                     "update",
@@ -165,15 +176,9 @@ impl<'a> AppSettingService<'a> {
             }
             None => {
                 // 新建时生成主键并记录完整快照 便于后续审计追踪
-                let setting_id = self
-                    .context
-                    .app
-                    .id_generator
-                    .get_id()
-                    .await
-                    .map_err(|error| {
-                        AppError::internal(format!("生成应用配置主键失败: {error}"))
-                    })?;
+                let setting_id = self.id_generator.get_id().await.map_err(|error| {
+                    AppError::internal(format!("生成应用配置主键失败: {error}"))
+                })?;
                 let after_log = json!({
                     "id": setting_id,
                     "module": module,
@@ -198,7 +203,7 @@ impl<'a> AppSettingService<'a> {
 
                 write_data_update_log_with_connection(
                     &tx,
-                    self.context.app.id_generator,
+                    self.id_generator,
                     "AppSetting",
                     setting_id,
                     "create",
@@ -236,7 +241,7 @@ impl<'a> AppSettingService<'a> {
             .filter(app_setting::Column::Module.eq(query.module.trim()))
             .filter(app_setting::Column::Key.eq(query.key.trim()))
             .not_deleted(app_setting::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -244,7 +249,7 @@ impl<'a> AppSettingService<'a> {
             return Ok(true);
         };
 
-        let tx = begin_transaction(self.context.app.db).await?;
+        let tx = begin_transaction(self.db).await?;
         let before_log = json!({
             "id": model.id,
             "module": model.module,
@@ -261,7 +266,7 @@ impl<'a> AppSettingService<'a> {
 
         write_data_update_log_with_connection(
             &tx,
-            self.context.app.id_generator,
+            self.id_generator,
             "AppSetting",
             setting_id,
             "delete",
@@ -284,7 +289,7 @@ impl<'a> AppSettingService<'a> {
             .column(app_setting::Column::Module)
             .not_deleted(app_setting::Column::DeleteTime)
             .into_tuple::<String>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 

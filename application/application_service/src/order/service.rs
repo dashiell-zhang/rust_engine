@@ -1,18 +1,20 @@
 use chrono::Utc;
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository::{order, order_detail, product};
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use sea_orm::{ColumnTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, Set};
 use serde_json::json;
 
 use application_interface::error::AppError;
-use application_runtime::context::{AppContext, CurrentUser};
+use application_model::shared::current_user::CurrentUser;
 
 use crate::user::models::PageListDto;
 use crate::write_support::{
     apply_soft_delete_audit_fields, apply_update_user_audit_field, page_offset,
-    write_data_update_log,
+    write_data_update_log_with_connection,
 };
 
 use super::models::{
@@ -29,14 +31,14 @@ const ORDER_STATE_REFUNDED: &str = "已退款";
 
 /// 订单管理应用服务
 pub struct OrderService<'a> {
-    /// 应用层上下文
-    context: AppContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
 }
 
 impl<'a> OrderService<'a> {
     /// 创建订单管理应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { context }
+    pub fn new(db: &'a DatabaseConnection, id_generator: &'a IdentifierGenerator) -> Self {
+        Self { db, id_generator }
     }
 
     /// 获取订单分页列表
@@ -66,11 +68,7 @@ impl<'a> OrderService<'a> {
             query = query.filter(order::Column::PayState.eq(pay_state));
         }
 
-        let total = query
-            .clone()
-            .count(self.context.db)
-            .await
-            .map_err(to_app_error)?;
+        let total = query.clone().count(self.db).await.map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
         if skip >= total {
@@ -83,7 +81,7 @@ impl<'a> OrderService<'a> {
         let list = query
             .order_by_desc(order::Column::Id)
             .signed_page(skip, params.page_size)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?
             .into_iter()
@@ -105,7 +103,7 @@ impl<'a> OrderService<'a> {
         let order_model = order::Entity::find()
             .filter(order::Column::Id.eq(order_id))
             .not_deleted(order::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -116,7 +114,7 @@ impl<'a> OrderService<'a> {
         let details = order_detail::Entity::find()
             .filter(order_detail::Column::OrderId.eq(order_id))
             .not_deleted(order_detail::Column::DeleteTime)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -125,7 +123,7 @@ impl<'a> OrderService<'a> {
         let products = product::Entity::find()
             .filter(product::Column::Id.is_in(product_ids))
             .not_deleted(product::Column::DeleteTime)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -162,7 +160,7 @@ impl<'a> OrderService<'a> {
         let model = order::Entity::find()
             .filter(order::Column::Id.eq(order_id))
             .not_deleted(order::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -184,12 +182,13 @@ impl<'a> OrderService<'a> {
         );
 
         active
-            .update_versioned(self.context.db)
+            .update_versioned(self.db)
             .await
             .map_err(|e| AppError::internal(format!("删除订单失败: {e}")))?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Order",
             order_id,
             "delete",
@@ -248,12 +247,13 @@ impl<'a> OrderService<'a> {
         apply_update_user_audit_field(&mut active.update_user_id, current_user);
 
         let updated = active
-            .update_versioned(self.context.db)
+            .update_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("更新订单状态失败: {error}")))?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Order",
             updated.id,
             "update_status",
@@ -293,12 +293,13 @@ impl<'a> OrderService<'a> {
         apply_update_user_audit_field(&mut active.update_user_id, current_user);
 
         let updated = active
-            .update_versioned(self.context.db)
+            .update_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("关闭订单失败: {error}")))?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Order",
             updated.id,
             "close",
@@ -342,12 +343,13 @@ impl<'a> OrderService<'a> {
         apply_update_user_audit_field(&mut active.update_user_id, current_user);
 
         let updated = active
-            .update_versioned(self.context.db)
+            .update_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("标记订单退款失败: {error}")))?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Order",
             updated.id,
             "refund",
@@ -365,7 +367,7 @@ impl<'a> OrderService<'a> {
         order::Entity::find()
             .filter(order::Column::Id.eq(order_id))
             .not_deleted(order::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?
             .ok_or_else(|| AppError::bad_request("订单不存在"))

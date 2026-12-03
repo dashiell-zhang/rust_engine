@@ -1,7 +1,12 @@
 use application_model::llm::parameters::{LlmParameterComparison, LlmParameters};
 use common::string_helper::eq_ordinal_ignore_case;
+use distributed_lock::DistributedLock;
+use identifier_generator::IdentifierGenerator;
+use llm::LlmClientFactory;
+use llm::LlmModelConfigResolver;
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use std::sync::OnceLock;
 
 use chrono::Utc;
@@ -17,9 +22,9 @@ use application_interface::{
     error::AppError,
     llm::{AppLlmChatRequest, AppLlmClient, AppLlmMessage, AppLlmRole, AppLlmUsage},
 };
+use application_model::shared::current_user::CurrentUser;
 use application_model::shared::models::page_offset;
 use application_model::user::models::PageListDto;
-use application_runtime::context::{CurrentUser, LlmContext};
 
 use super::client_adapter::ModelConfigAppLlmClient;
 use super::models::{
@@ -31,16 +36,29 @@ use super::models::{
 ///
 /// 负责 LLM 应用配置的增删改查与测试调用
 pub struct LlmAppService<'a> {
-    /// 应用层上下文
-    context: LlmContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    distributed_lock: &'a dyn DistributedLock,
+    client_factory: &'a dyn LlmClientFactory,
+    model_config_resolver: &'a dyn LlmModelConfigResolver,
 }
 
 impl<'a> LlmAppService<'a> {
     /// 创建 LLM 应用配置服务
-    ///
-    /// 使用统一 LLM 上下文访问数据库和客户端工厂
-    pub fn new(context: LlmContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        distributed_lock: &'a dyn DistributedLock,
+        client_factory: &'a dyn LlmClientFactory,
+        model_config_resolver: &'a dyn LlmModelConfigResolver,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            distributed_lock,
+            client_factory,
+            model_config_resolver,
+        }
     }
 
     /// 获取 LLM 应用配置分页列表
@@ -49,63 +67,58 @@ impl<'a> LlmAppService<'a> {
         params: LlmAppPageRequest,
         stopping: &common::cancellation::CancellationToken,
     ) -> Result<LlmAppPageListDto, AppError> {
-        repository_core::postgres_operation::read_with_cancellation(
-            self.context.app.db,
-            stopping,
-            async |tx| {
-                let skip = page_offset(params.page, params.page_size)?;
+        repository_core::postgres_operation::read_with_cancellation(self.db, stopping, async |tx| {
+            let skip = page_offset(params.page, params.page_size)?;
 
-                let mut query = llm_app::Entity::find().not_deleted(llm_app::Column::DeleteTime);
+            let mut query = llm_app::Entity::find().not_deleted(llm_app::Column::DeleteTime);
 
-                if let Some(keyword) = &params.keyword {
-                    let keyword = keyword.trim();
-                    if !keyword.is_empty() {
-                        let pattern = repository_core::extensions::contains_pattern(keyword);
-                        query = query.filter(
-                            llm_app::Column::Code
-                                .like(pattern.clone())
-                                .or(llm_app::Column::Name.like(pattern.clone()))
-                                .or(llm_app::Column::Remark.like(pattern)),
-                        );
-                    }
+            if let Some(keyword) = &params.keyword {
+                let keyword = keyword.trim();
+                if !keyword.is_empty() {
+                    let pattern = repository_core::extensions::contains_pattern(keyword);
+                    query = query.filter(
+                        llm_app::Column::Code
+                            .like(pattern.clone())
+                            .or(llm_app::Column::Name.like(pattern.clone()))
+                            .or(llm_app::Column::Remark.like(pattern)),
+                    );
                 }
+            }
 
-                if let Some(is_enable) = params.is_enable {
-                    query = query.filter(llm_app::Column::IsEnable.eq(is_enable));
-                }
+            if let Some(is_enable) = params.is_enable {
+                query = query.filter(llm_app::Column::IsEnable.eq(is_enable));
+            }
 
-                let total = query.clone().count(tx).await.map_err(to_app_error)?;
-                let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
+            let total = query.clone().count(tx).await.map_err(to_app_error)?;
+            let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
-                if skip >= total {
-                    return Ok(PageListDto {
-                        total,
-                        list: (total != 0).then(Vec::new),
-                    });
-                }
-
-                let apps = query
-                    .order_by_desc(llm_app::Column::Id)
-                    .signed_page(skip, params.page_size)
-                    .all(tx)
-                    .await
-                    .map_err(to_app_error)?;
-
-                let model_details =
-                    load_model_details(tx, apps.iter().map(|item| item.llm_model_id).collect())
-                        .await?;
-
-                let list = apps
-                    .into_iter()
-                    .map(|app| to_llm_app_dto(app, &model_details))
-                    .collect();
-
-                Ok(PageListDto {
+            if skip >= total {
+                return Ok(PageListDto {
                     total,
-                    list: Some(list),
-                })
-            },
-        )
+                    list: (total != 0).then(Vec::new),
+                });
+            }
+
+            let apps = query
+                .order_by_desc(llm_app::Column::Id)
+                .signed_page(skip, params.page_size)
+                .all(tx)
+                .await
+                .map_err(to_app_error)?;
+
+            let model_details =
+                load_model_details(tx, apps.iter().map(|item| item.llm_model_id).collect()).await?;
+
+            let list = apps
+                .into_iter()
+                .map(|app| to_llm_app_dto(app, &model_details))
+                .collect();
+
+            Ok(PageListDto {
+                total,
+                list: Some(list),
+            })
+        })
         .await
     }
 
@@ -118,7 +131,7 @@ impl<'a> LlmAppService<'a> {
         let model = llm_app::Entity::find()
             .filter(llm_app::Column::Id.eq(llm_app_id))
             .not_deleted(llm_app::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -126,8 +139,7 @@ impl<'a> LlmAppService<'a> {
             return Ok(None);
         };
 
-        let model_details =
-            load_model_details(self.context.app.db, vec![model.llm_model_id]).await?;
+        let model_details = load_model_details(self.db, vec![model.llm_model_id]).await?;
 
         Ok(Some(to_llm_app_dto(model, &model_details)))
     }
@@ -143,7 +155,6 @@ impl<'a> LlmAppService<'a> {
 
         let code = dto.code.trim().to_string();
         let code_lock = self
-            .context
             .distributed_lock
             .try_lock(
                 &format!("llm:app:code:{code}"),
@@ -154,7 +165,6 @@ impl<'a> LlmAppService<'a> {
             .ok_or_else(|| AppError::bad_request("当前应用 Code 正在处理中，请稍后重试"))?;
         let result = async {
             let model_lock = self
-                .context
                 .distributed_lock
                 .try_lock(
                     &format!("llm:model:id:{}", dto.llm_model_id),
@@ -167,7 +177,7 @@ impl<'a> LlmAppService<'a> {
                 let exists = llm_app::Entity::find()
                     .filter(llm_app::Column::Code.eq(code.clone()))
                     .not_deleted(llm_app::Column::DeleteTime)
-                    .count(self.context.app.db)
+                    .count(self.db)
                     .await
                     .map_err(to_app_error)?;
 
@@ -176,8 +186,7 @@ impl<'a> LlmAppService<'a> {
                 }
 
                 let protocol =
-                    validate_llm_model_state(self.context.app.db, dto.llm_model_id, dto.is_enable)
-                        .await?;
+                    validate_llm_model_state(self.db, dto.llm_model_id, dto.is_enable).await?;
                 let template = dto.prompt_template.trim();
                 let template = if protocol == llm::LlmProtocolType::SystemOne as i32 {
                     super::decision::prepare(
@@ -199,15 +208,9 @@ impl<'a> LlmAppService<'a> {
                     template.to_owned()
                 };
 
-                let id = self
-                    .context
-                    .app
-                    .id_generator
-                    .get_id()
-                    .await
-                    .map_err(|error| {
-                        AppError::internal(format!("生成 LLM 应用主键失败: {error}"))
-                    })?;
+                let id = self.id_generator.get_id().await.map_err(|error| {
+                    AppError::internal(format!("生成 LLM 应用主键失败: {error}"))
+                })?;
                 let model = llm_app::ActiveModel {
                     row_version: Default::default(),
                     id: Set(id),
@@ -228,7 +231,7 @@ impl<'a> LlmAppService<'a> {
                 };
 
                 model
-                    .insert_versioned(self.context.app.db)
+                    .insert_versioned(self.db)
                     .await
                     .map_err(|e| AppError::internal(format!("创建 LLM 应用配置失败: {e}")))?;
 
@@ -255,7 +258,7 @@ impl<'a> LlmAppService<'a> {
         let model = llm_app::Entity::find()
             .filter(llm_app::Column::Id.eq(llm_app_id))
             .not_deleted(llm_app::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -268,7 +271,6 @@ impl<'a> LlmAppService<'a> {
 
         let code = dto.code.trim().to_string();
         let code_lock = self
-            .context
             .distributed_lock
             .try_lock(
                 &format!("llm:app:code:{code}"),
@@ -279,7 +281,6 @@ impl<'a> LlmAppService<'a> {
             .ok_or_else(|| AppError::bad_request("当前应用 Code 正在处理中，请稍后重试"))?;
         let result = async {
             let model_lock = self
-                .context
                 .distributed_lock
                 .try_lock(
                     &format!("llm:model:id:{}", dto.llm_model_id),
@@ -293,7 +294,7 @@ impl<'a> LlmAppService<'a> {
                     .filter(llm_app::Column::Id.ne(llm_app_id))
                     .filter(llm_app::Column::Code.eq(code.clone()))
                     .not_deleted(llm_app::Column::DeleteTime)
-                    .count(self.context.app.db)
+                    .count(self.db)
                     .await
                     .map_err(to_app_error)?;
 
@@ -302,8 +303,7 @@ impl<'a> LlmAppService<'a> {
                 }
 
                 let protocol =
-                    validate_llm_model_state(self.context.app.db, dto.llm_model_id, dto.is_enable)
-                        .await?;
+                    validate_llm_model_state(self.db, dto.llm_model_id, dto.is_enable).await?;
                 let template = dto.prompt_template.trim();
                 let template = if protocol == llm::LlmProtocolType::SystemOne as i32 {
                     super::decision::prepare(
@@ -349,7 +349,7 @@ impl<'a> LlmAppService<'a> {
                 active.update_user_id = Set(Some(current_user.user_id));
 
                 active
-                    .update_versioned(self.context.app.db)
+                    .update_versioned(self.db)
                     .await
                     .map_err(repository_core::versioned::write_error)?;
 
@@ -373,7 +373,7 @@ impl<'a> LlmAppService<'a> {
         let model = llm_app::Entity::find()
             .filter(llm_app::Column::Id.eq(llm_app_id))
             .not_deleted(llm_app::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -386,7 +386,7 @@ impl<'a> LlmAppService<'a> {
         active.delete_user_id = Set(Some(current_user.user_id));
 
         active
-            .update_versioned(self.context.app.db)
+            .update_versioned(self.db)
             .await
             .map_err(repository_core::versioned::write_error)?;
 
@@ -401,7 +401,6 @@ impl<'a> LlmAppService<'a> {
         request: TestLlmAppRequest,
     ) -> Result<TestLlmAppResult, AppError> {
         let model_config = self
-            .context
             .model_config_resolver
             .get_config(request.llm_model_id)
             .await?
@@ -422,7 +421,6 @@ impl<'a> LlmAppService<'a> {
                 Some(&parameters),
             )?;
             let client = self
-                .context
                 .client_factory
                 .create_decision_client(model_config)
                 .map_err(|e| AppError::internal(e.to_string()))?;
@@ -444,8 +442,7 @@ impl<'a> LlmAppService<'a> {
                 }),
             });
         }
-        let client =
-            ModelConfigAppLlmClient::new(model_config.clone(), self.context.client_factory)?;
+        let client = ModelConfigAppLlmClient::new(model_config.clone(), self.client_factory)?;
 
         validate_required_parameters(
             request.system_prompt_template.as_deref(),

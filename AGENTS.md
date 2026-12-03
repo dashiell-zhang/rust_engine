@@ -149,9 +149,9 @@
 ## 分层边界
 
 - HTTP 相关关注点、路由注册和宿主装配应放在 `presentation/*` 与 `project_core/*`。
-- 对外 HTTP 调用应复用 `http_client::HttpClientFactory` 这类宿主级工厂，由 `project_core/*` 或运行时宿主统一创建并通过上下文注入；不要在应用服务或基础设施调用点长期持有自行创建的 `reqwest::Client`。
+- 对外 HTTP 调用应复用 `http_client::HttpClientFactory` 这类宿主级工厂，由 `project_core/*` 或运行时宿主统一创建，直接传给使用它的服务；不要在应用服务或基础设施调用点长期持有自行创建的 `reqwest::Client`。
 - 业务流程与编排应放在 `application_service*` 系列 crate 中。
-- 跨宿主契约应放在 `application_interface`，DTO 和配置模型应放在 `application_model`。运行资源上下文放在 `application_runtime`，JWT 编解码归属 `infrastructure/jwt_auth`，HTTP 工厂归属 `infrastructure/http_client`；不得回填到接口层。DTO/契约使用 common 时关闭默认 runtime 特性。
+- 跨宿主契约应放在 `application_interface`，DTO 和配置模型应放在 `application_model`。宿主将实际使用的依赖直接传给应用服务构造函数，JWT 编解码归属 `infrastructure/jwt_auth`，HTTP 工厂归属 `infrastructure/http_client`；不得回填到接口层。DTO/契约使用 common 时关闭默认 runtime 特性。
 - WebAPI 业务连接、日志查询和业务服务工厂通过 presentation 的资源工厂显式注册，公共宿主只运行资源健康检查管线。模块通过 `DatabaseModules` 按类型注册，禁止重复覆盖；业务事务使用 `ModuleDatabase::begin`，事务入队必须验证连接归属。
 - 文件、邮件、短信提供商契约归属各自基础设施组件，应用接口可以单向兼容导出；基础设施不得直接或间接反向依赖应用 crate。只需文件契约时关闭 file_storage 的默认 local 特性。
 - WebAPI 业务能力按 `webapi_support::services::ServiceKey` 独立注册，入口只选择启用功能所需的能力；不要恢复全量 ServiceFactory。新增 Feature 必须在 `validate_resources` 中声明所需能力，处理器通过 `services().能力()?` 或 `get::<Key>()?` 调用。LLM 默认实现需显式启用 webapi_support 的 llm 特性。
@@ -162,13 +162,13 @@
 - 仅个别宿主使用的能力通过相应应用 crate、feature 和宿主注册接入。不要用空实现、可空依赖或让其他宿主补齐无关注册来掩盖依赖问题；保留已约定的可选组件语义。
 - LLM 业务调用通过 `application_interface` 的 `LlmInvokeService`。支付模块专用的支付宝、微信协议留在 `application_service_payment::pay` 的内部模块；订单规则、配置查询留在支付服务。
 - 资源工厂接收宿主持有的 `ResourceCleanup`；新异步资源优先通过 `acquire` 创建并立即登记，模块池使用 `connect_managed`。停机先排空消费者和日志，再逆序清理资源，共用绝对期限；不得重复登记已有日志/事件/后台组件的收尾，不在 Drop 中另起异步清理任务。构建后不启动的宿主需显式 `shutdown().await`；接入细节见 [宿主扩展](docs/host-extensions.md)。
-- `webapi_core` 不得依赖 application_runtime、repository_core 或 SeaORM。CurrentUser 直接来自 application_model；JWT 编解码使用 jwt_auth，原 application_runtime::auth 仅兼容导出。
+- `webapi_core` 不得依赖 具体应用服务、repository_core 或 SeaORM。CurrentUser 直接来自 application_model；JWT 编解码使用 jwt_auth。
 - WebAPI 资源工厂接收宿主已配置的共享 HTTP 工厂，文件提供商通过 `FileStorageResource` 显式注册；本地存储注册 `FileStorageResource(None)`，不能把缺少注册当作本地模式。邮件能力由有实际需要的入口装配，不回填到公共 AppState。
 - 文件、短信、SMTP 的具体配置归属各组件；文件提供商选择复用 `presentation/file_storage_support`，短信/邮件组合配置归属任务入口，不在公共宿主重新声明具体提供商枚举或参数。`Settings::load` 保留合并后的启动快照，入口通过 `extension<T>()` 解析并用 `validate_configuration` 在资源创建前校验，不另读文件或环境变量；配置映射见 [组件配置](docs/component-configuration.md)。
 - 云文件配置中的旧 `endpoint` 仍仅兼容解析，不能因配置搬迁启用它；运行时 `url` 继续取 `file.public_base_url`。WebAPI 仍持有通用文件路径和公开地址；任务文件配置归属表现层，邮件附件内容根目录仍取工作目录。
 - 数据库纯配置位于 `common::database_settings`，连接选项由 `repository_core::connection` 构造；WebAPI、任务和工具保留各自默认参数，None 的 acquire/max_lifetime 不得擅自改为 WebAPI 默认值。
 - LLM 运行调用通过 `llm::LlmClientFactory` 与 `llm::LlmModelConfigResolver`；具体实现由入口分别注册到 LlmClientFactoryResource、LlmModelConfigResource。数据库解析器留在 application_service_llm，不在服务内部绕过注入调用默认工厂或查询函数。默认解析器复用业务写池、不增加缓存。
-- `application_runtime::context::LlmContext` 需启用 llm 特性；模型 CRUD 使用不含运行依赖的 LlmModelContext。LLM 应用与调用能力在启动阶段检查两个运行依赖，纯模型及会话查询不强制装配它们；保持既有取消包装和流生命周期。
+- 模型 CRUD 只接收数据库、发号器和分布式锁。LLM 应用与调用能力在启动阶段检查两个运行依赖，纯模型及会话查询不强制装配它们；保持既有取消包装和流生命周期。
 - WebAPI 业务服务契约放在 `application_interface::services`，参数与结果只使用模型或通用类型，不暴露数据库连接、实体和 HTTP 上下文。`application_interface` 依赖 `application_model`，模型层不得反向依赖接口层。
 - 请求处理器通过工厂返回的服务契约调用用例，具体实现仅在宿主适配器选择。使用服务工厂宏的 `实现类型 => dyn 契约 + 生命周期` 声明；新增操作同步修改契约与实现绑定，不在 handler 导入具体应用服务。
 - `/Base` 的地区、字典和验证码用例统一通过 `BaseService`；地区与字典使用宿主只读连接，不复用写库上下文或额外缓存结果。验证码归属基础服务，保持五分钟有效及相同标记覆盖规则。
@@ -329,5 +329,5 @@
 
 - 当某项功能依赖基础设施选型时，优先切换或注册正确的实现 crate，而不是添加宿主特定条件分支。
 - 当涉及持久化初始化时，优先检查迁移代码与运行时配置是否匹配。
-- WebAPI、TaskService 等宿主如果需要对外 HTTP 能力，应各自在宿主状态中装配共享 HTTP 客户端工厂，并把工厂引用传入需要的应用上下文；这样既能复用连接池，又能按生命周期轮换底层 client，避免 DNS 和长连接长期不刷新的问题。
+- WebAPI、TaskService 等宿主如果需要对外 HTTP 能力，应各自在宿主状态中装配共享 HTTP 客户端工厂，并把工厂引用传入需要它的应用服务；这样既能复用连接池，又能按生命周期轮换底层 client，避免 DNS 和长连接长期不刷新的问题。
 - 需要更广泛的项目背景时，请回链到 [README.md](README.md)，不要在 agent 指令中重复架构说明。

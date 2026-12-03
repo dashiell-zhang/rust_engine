@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-application_runtime = { path = "../application_runtime", features = ["llm"] }
+distributed_lock = { path = "../../infrastructure/distributed_lock" }
+identifier_generator = { path = "../../infrastructure/identifier_generator" }
 repository_core = { path = "../../infrastructure/repository_core" }
 application_interface = { path = "../application_interface" }
 application_model = { path = "../application_model" }

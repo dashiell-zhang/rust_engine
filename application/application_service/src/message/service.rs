@@ -1,19 +1,34 @@
 use application_model::message::models::SendEmailDto;
-use application_runtime::context::MessageContext;
 use common::{app_error::AppError, download_directory::DownloadDirectory};
+use email::AppEmailSender;
 use email::{SendEmailAttachment, SendEmailRequest};
+use file_storage::AppFileStorage;
 use repository::{extensions::SoftDeleteEntityExt, file};
+use sea_orm::DatabaseConnection;
 use sea_orm::{ColumnTrait, QueryFilter, QuerySelect};
 use std::collections::{HashMap, HashSet};
 
 /// 邮件用例；附件按记录路径相对于宿主内容目录解析。
 pub struct MessageService<'a> {
-    context: MessageContext<'a>,
+    db: &'a DatabaseConnection,
+    root_path: &'a std::path::Path,
+    file_storage: Option<&'a dyn AppFileStorage>,
+    email_sender: Option<&'a dyn AppEmailSender>,
 }
 
 impl<'a> MessageService<'a> {
-    pub fn new(context: MessageContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        root_path: &'a std::path::Path,
+        file_storage: Option<&'a dyn AppFileStorage>,
+        email_sender: Option<&'a dyn AppEmailSender>,
+    ) -> Self {
+        Self {
+            db,
+            root_path,
+            file_storage,
+            email_sender,
+        }
     }
 
     /// 云附件在发送期间保留，发送结束或取消时释放。
@@ -27,8 +42,7 @@ impl<'a> MessageService<'a> {
             .into_iter()
             .map(|address| address.ok_or_else(|| AppError::internal("邮件收件人地址为空")))
             .collect::<Result<Vec<_>, _>>()?;
-        self.context
-            .email_sender
+        self.email_sender
             .ok_or_else(|| AppError::internal("邮件发送器未配置"))?
             .send_email(SendEmailRequest {
                 to_addresses,
@@ -55,7 +69,7 @@ impl<'a> MessageService<'a> {
             .column(file::Column::Name)
             .column(file::Column::Path)
             .into_tuple::<(i64, String, String)>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(|error| AppError::internal(format!("查询附件记录失败: {error}")))?;
         let records = records
@@ -72,7 +86,7 @@ impl<'a> MessageService<'a> {
             if !paths.insert(path) {
                 return Err(AppError::internal("邮件附件路径重复"));
             }
-            let local_path = if let Some(storage) = self.context.file_storage {
+            let local_path = if let Some(storage) = self.file_storage {
                 let dir = match &downloads {
                     Some(dir) => dir,
                     None => downloads.insert(DownloadDirectory::create().map_err(|error| {
@@ -89,7 +103,7 @@ impl<'a> MessageService<'a> {
                 }
                 local_path
             } else {
-                self.context.root_path.join(path)
+                self.root_path.join(path)
             };
             let local_path_text = local_path
                 .to_str()

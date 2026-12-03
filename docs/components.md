@@ -20,7 +20,6 @@
 | --- | --- | --- |
 | [`application_model`](../application/application_model) | 在 HTTP 和任务间传递数据时使用 DTO。例如将 `SendSmsDto` 转为队列参数可调用 `to_queue_json()`。 | [任务服务](task-service.md) |
 | [`application_interface`](../application/application_interface) | 为另一个宿主提供相同业务功能时，依赖 `services` 中的 trait。例如消息处理器通过 `SmsService::send_sms` 调用发送用例。 | [业务模块与服务装配](database-modules.md) |
-| [`application_runtime`](../application/application_runtime) | 组装服务所需资源时，从 `context` 选择对应上下文。例如短信服务接收 `SmsContext`，只需提供已配置的发送器。 | [业务模块与服务装配](database-modules.md) |
 | [`application_service`](../application/application_service) | 修改业务规则时进入用例目录。例如角色编辑的占码检查、版本校验与保存顺序位于 `role/service.rs`。 | [PostgreSQL 行版本与并发保存](optimistic-concurrency.md) |
 | [`application_service_llm`](../application/application_service_llm) | 通过应用编码发起对话时复用已保存的模型、提示词和会话配置，普通调用与流式调用见示例。 | [LLM 模型与应用调用](llm.md) |
 | [`application_service_payment`](../application/application_service_payment) | 按订单生成支付请求、处理支付宝或微信通知时，由此层检查订单与金额并协调持久化。 | [支付接口](payments.md) |

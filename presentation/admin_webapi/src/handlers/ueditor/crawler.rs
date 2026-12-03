@@ -7,7 +7,7 @@ use std::{
 };
 
 use application_model::file::models::UploadFileDto;
-use application_runtime::context::CurrentUser;
+use application_model::shared::current_user::CurrentUser;
 use common::{
     cancellation::CancellationToken, io_helper::TemporaryFileGuard,
     string_helper::is_public_ip_address,

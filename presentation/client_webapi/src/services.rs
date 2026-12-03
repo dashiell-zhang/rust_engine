@@ -1,3 +1,5 @@
+use distributed_cache::DistributedCache;
+use distributed_lock::DistributedLock;
 use std::{convert::Infallible, time::Duration};
 
 use crate::state::AppState;
@@ -21,7 +23,7 @@ impl<'a> DemoServices<'a> {
 generate_direct_service_factory! {
     impl_generics = <'a>;
     factory = DemoServices<'a>;
-    (self.state) {
+    (self.state.cache.as_ref(), self.state.distributed_lock.as_ref()) {
         demo: DemoService<'a> => dyn Demo + 'a,
         demo2: Demo2Service<'a>
     }
@@ -36,12 +38,16 @@ pub trait Demo: Send + Sync {
 
 /// 客户端宿主的接口服务演示。
 pub struct DemoService<'a> {
-    state: &'a AppState,
+    cache: &'a dyn DistributedCache,
+    distributed_lock: &'a dyn DistributedLock,
 }
 
 impl<'a> DemoService<'a> {
-    pub fn new(state: &'a AppState) -> Self {
-        Self { state }
+    pub fn new(cache: &'a dyn DistributedCache, distributed_lock: &'a dyn DistributedLock) -> Self {
+        Self {
+            cache,
+            distributed_lock,
+        }
     }
 
     pub fn echo(&self, name: &str) -> String {
@@ -49,7 +55,7 @@ impl<'a> DemoService<'a> {
     }
 
     #[invocation(key_scope = "client.demo.add", key_include_self = false)]
-    #[cacheable(cache = self.state.cache, lock = self.state.distributed_lock, ttl_seconds = 120)]
+    #[cacheable(cache = self.cache, lock = self.distributed_lock, ttl_seconds = 120)]
     pub async fn add(&self, a: i32, b: i32) -> Result<i32, AppError> {
         sleep(Duration::from_millis(10)).await;
         Ok(a.wrapping_add(b))
@@ -68,12 +74,16 @@ impl Demo for DemoService<'_> {
 
 /// 客户端宿主的引用参数及异步序列演示。
 pub struct Demo2Service<'a> {
-    state: &'a AppState,
+    cache: &'a dyn DistributedCache,
+    distributed_lock: &'a dyn DistributedLock,
 }
 
 impl<'a> Demo2Service<'a> {
-    pub fn new(state: &'a AppState) -> Self {
-        Self { state }
+    pub fn new(cache: &'a dyn DistributedCache, distributed_lock: &'a dyn DistributedLock) -> Self {
+        Self {
+            cache,
+            distributed_lock,
+        }
     }
 
     pub fn echo(&self, name: &str) -> String {
@@ -81,7 +91,7 @@ impl<'a> Demo2Service<'a> {
     }
 
     #[invocation(key_scope = "client.demo2.add", key_include_self = false)]
-    #[cacheable(cache = self.state.cache, lock = self.state.distributed_lock, ttl_seconds = 120,
+    #[cacheable(cache = self.cache, lock = self.distributed_lock, ttl_seconds = 120,
         key = (a, b, source_generator_runtime::trusted_serde_key(article)))]
     pub async fn add(&self, a: i32, b: i32, article: &ArticleDto) -> Result<i32, AppError> {
         let _ = article;

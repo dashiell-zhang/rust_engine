@@ -1,6 +1,8 @@
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::future::Future;
@@ -15,8 +17,8 @@ use sea_orm::{
 use serde_json::json;
 
 use application_interface::error::AppError;
+use application_model::shared::current_user::CurrentUser;
 use application_model::shared::models::PageRequestDto;
-use application_runtime::context::{AppContext, CurrentUser};
 
 use crate::user::models::PageListDto;
 use crate::write_support::{
@@ -34,14 +36,14 @@ use super::models::{
 
 /// 文章模块应用服务，涵盖栏目与文章两类资源的管理
 pub struct ArticleService<'a> {
-    /// 应用层上下文
-    context: AppContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
 }
 
 impl<'a> ArticleService<'a> {
     /// 创建文章模块应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { context }
+    pub fn new(db: &'a DatabaseConnection, id_generator: &'a IdentifierGenerator) -> Self {
+        Self { db, id_generator }
     }
 
     /// 获取栏目分页列表
@@ -53,11 +55,7 @@ impl<'a> ArticleService<'a> {
 
         let query = category::Entity::find().not_deleted(category::Column::DeleteTime);
 
-        let total = query
-            .clone()
-            .count(self.context.db)
-            .await
-            .map_err(to_app_error)?;
+        let total = query.clone().count(self.db).await.map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
         if skip >= total {
@@ -71,7 +69,7 @@ impl<'a> ArticleService<'a> {
             .order_by_asc(category::Column::Sort)
             .order_by_asc(category::Column::Id)
             .signed_page(skip, params.page_size)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -85,7 +83,7 @@ impl<'a> ArticleService<'a> {
             category::Entity::find()
                 .filter(category::Column::Id.is_in(parent_ids))
                 .not_deleted(category::Column::DeleteTime)
-                .all(self.context.db)
+                .all(self.db)
                 .await
                 .map_err(to_app_error)?
         };
@@ -132,7 +130,7 @@ impl<'a> ArticleService<'a> {
                     category::Column::Name,
                 ])
                 .into_tuple::<(i64, Option<i64>, String)>()
-                .all(self.context.db)
+                .all(self.db)
                 .await
                 .map_err(to_app_error)?;
             let mut children: HashMap<Option<i64>, Vec<(i64, String)>> = HashMap::new();
@@ -148,7 +146,7 @@ impl<'a> ArticleService<'a> {
         let model = category::Entity::find()
             .filter(category::Column::Id.eq(category_id))
             .not_deleted(category::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -162,7 +160,7 @@ impl<'a> ArticleService<'a> {
                 .select_only()
                 .column(category::Column::Name)
                 .into_tuple::<String>()
-                .one(self.context.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?
         } else {
@@ -191,11 +189,10 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("栏目名称不可以为空"));
         }
 
-        let tx = begin_serializable(self.context.db).await?;
+        let tx = begin_serializable(self.db).await?;
         validate_category_parent(&tx, dto.parent_id, None).await?;
 
         let id = self
-            .context
             .id_generator
             .get_id()
             .await
@@ -228,7 +225,7 @@ impl<'a> ArticleService<'a> {
 
         write_data_update_log_with_connection(
             &tx,
-            self.context.id_generator,
+            self.id_generator,
             "Category",
             id,
             "create",
@@ -257,7 +254,7 @@ impl<'a> ArticleService<'a> {
             return Err(AppError::bad_request("栏目名称不可以为空"));
         }
 
-        let tx = begin_serializable(self.context.db).await?;
+        let tx = begin_serializable(self.db).await?;
 
         let model = category::Entity::find()
             .filter(category::Column::Id.eq(category_id))
@@ -294,7 +291,7 @@ impl<'a> ArticleService<'a> {
         if changed {
             write_data_update_log_with_connection(
                 &tx,
-                self.context.id_generator,
+                self.id_generator,
                 "Category",
                 category_id,
                 "update",
@@ -321,7 +318,7 @@ impl<'a> ArticleService<'a> {
         category_id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        let tx = begin_serializable(self.context.db).await?;
+        let tx = begin_serializable(self.db).await?;
         let model = category::Entity::find()
             .filter(category::Column::Id.eq(category_id))
             .not_deleted(category::Column::DeleteTime)
@@ -376,7 +373,7 @@ impl<'a> ArticleService<'a> {
 
         write_data_update_log_with_connection(
             &tx,
-            self.context.id_generator,
+            self.id_generator,
             "Category",
             category_id,
             "delete",
@@ -402,11 +399,7 @@ impl<'a> ArticleService<'a> {
 
         let query = article::Entity::find().not_deleted(article::Column::DeleteTime);
 
-        let total = query
-            .clone()
-            .count(self.context.db)
-            .await
-            .map_err(to_app_error)?;
+        let total = query.clone().count(self.db).await.map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
         if skip >= total {
@@ -420,7 +413,7 @@ impl<'a> ArticleService<'a> {
             .order_by_asc(article::Column::Sort)
             .order_by_desc(article::Column::Id)
             .signed_page(skip, params.page_size)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -431,7 +424,7 @@ impl<'a> ArticleService<'a> {
             category::Entity::find()
                 .filter(category::Column::Id.is_in(category_ids))
                 .not_deleted(category::Column::DeleteTime)
-                .all(self.context.db)
+                .all(self.db)
                 .await
                 .map_err(to_app_error)?
         };
@@ -472,7 +465,7 @@ impl<'a> ArticleService<'a> {
         let model = article::Entity::find()
             .filter(article::Column::Id.eq(article_id))
             .not_deleted(article::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -483,7 +476,7 @@ impl<'a> ArticleService<'a> {
         let category_name = category::Entity::find()
             .filter(category::Column::Id.eq(model.category_id))
             .not_deleted(category::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?
             .map(|c| c.name);
@@ -519,7 +512,7 @@ impl<'a> ArticleService<'a> {
         if let Some(category_id) = params.category_id {
             if params.include_children {
                 let mut category_ids = vec![category_id];
-                load_child_category_ids(self.context.db, category_id, &mut category_ids).await?;
+                load_child_category_ids(self.db, category_id, &mut category_ids).await?;
                 query = query.filter(article::Column::CategoryId.is_in(category_ids));
             } else {
                 query = query.filter(article::Column::CategoryId.eq(category_id));
@@ -535,11 +528,7 @@ impl<'a> ArticleService<'a> {
             query = query.filter(article::Column::Title.contains(keyword));
         }
 
-        let total = query
-            .clone()
-            .count(self.context.db)
-            .await
-            .map_err(to_app_error)?;
+        let total = query.clone().count(self.db).await.map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
         if skip >= total {
@@ -553,12 +542,12 @@ impl<'a> ArticleService<'a> {
             .order_by_desc(article::Column::Sort)
             .order_by_desc(article::Column::Id)
             .signed_page(skip, params.page_size)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
         let category_ids: Vec<i64> = articles.iter().map(|item| item.category_id).collect();
-        let categories = load_category_map(self.context.db, &category_ids).await?;
+        let categories = load_category_map(self.db, &category_ids).await?;
 
         let list = articles
             .into_iter()
@@ -596,7 +585,7 @@ impl<'a> ArticleService<'a> {
             .filter(article::Column::Id.eq(article_id))
             .not_deleted(article::Column::DeleteTime)
             .filter(article::Column::IsDisplay.eq(true))
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -607,7 +596,7 @@ impl<'a> ArticleService<'a> {
         let category_name = category::Entity::find()
             .filter(category::Column::Id.eq(model.category_id))
             .not_deleted(category::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?
             .map(|item| item.name);
@@ -641,7 +630,7 @@ impl<'a> ArticleService<'a> {
             let categories = query
                 .order_by_asc(category::Column::Sort)
                 .order_by_asc(category::Column::Id)
-                .all(self.context.db)
+                .all(self.db)
                 .await
                 .map_err(to_app_error)?;
 
@@ -680,12 +669,12 @@ impl<'a> ArticleService<'a> {
             .order_by_desc(article::Column::Sort)
             .order_by_desc(article::Column::Id)
             .limit(params.take)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
         let category_ids: Vec<i64> = articles.iter().map(|item| item.category_id).collect();
-        let categories = load_category_map(self.context.db, &category_ids).await?;
+        let categories = load_category_map(self.db, &category_ids).await?;
 
         Ok(articles
             .into_iter()
@@ -718,7 +707,7 @@ impl<'a> ArticleService<'a> {
             .filter(article::Column::Id.eq(article_id))
             .not_deleted(article::Column::DeleteTime)
             .filter(article::Column::IsDisplay.eq(true))
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -734,7 +723,7 @@ impl<'a> ArticleService<'a> {
             .filter(article::Column::Id.eq(article_id))
             .not_deleted(article::Column::DeleteTime)
             .filter(article::Column::IsDisplay.eq(true))
-            .exec(self.context.db)
+            .exec(self.db)
             .await
             .map_err(|error| AppError::internal(format!("更新文章点击量失败: {error}")))?;
 
@@ -746,7 +735,7 @@ impl<'a> ArticleService<'a> {
             .filter(article::Column::Id.eq(article_id))
             .not_deleted(article::Column::DeleteTime)
             .filter(article::Column::IsDisplay.eq(true))
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?
             .ok_or_else(|| AppError::internal("读取文章点击量失败"))?;
@@ -770,7 +759,7 @@ impl<'a> ArticleService<'a> {
             .filter(article::Column::Id.eq(article_id))
             .not_deleted(article::Column::DeleteTime)
             .filter(article::Column::IsDisplay.eq(true))
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -781,7 +770,7 @@ impl<'a> ArticleService<'a> {
         let mut candidates = article::Entity::find()
             .not_deleted(article::Column::DeleteTime)
             .filter(article::Column::IsDisplay.eq(true))
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -820,7 +809,7 @@ impl<'a> ArticleService<'a> {
         dto: EditArticleDto,
         current_user: &CurrentUser,
     ) -> Result<String, AppError> {
-        self.create_article_with_connection(self.context.db, dto, current_user)
+        self.create_article_with_connection(self.db, dto, current_user)
             .await
     }
 
@@ -843,7 +832,6 @@ impl<'a> ArticleService<'a> {
 
         let digest = resolve_digest(dto.digest.as_deref(), dto.content.as_deref());
         let id = self
-            .context
             .id_generator
             .get_id()
             .await
@@ -882,7 +870,7 @@ impl<'a> ArticleService<'a> {
         dto: EditArticleDto,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        self.update_article_with_connection(self.context.db, article_id, dto, current_user)
+        self.update_article_with_connection(self.db, article_id, dto, current_user)
             .await?;
         Ok(true)
     }
@@ -960,7 +948,7 @@ impl<'a> ArticleService<'a> {
 
         write_data_update_log_with_connection(
             db,
-            self.context.id_generator,
+            self.id_generator,
             "Article",
             article_id,
             "update",
@@ -988,7 +976,7 @@ impl<'a> ArticleService<'a> {
         article_id: i64,
         current_user: &CurrentUser,
     ) -> Result<bool, AppError> {
-        self.delete_article_with_connection(self.context.db, article_id, current_user)
+        self.delete_article_with_connection(self.db, article_id, current_user)
             .await?;
         Ok(true)
     }
@@ -1042,7 +1030,7 @@ impl<'a> ArticleService<'a> {
 
         write_data_update_log_with_connection(
             db,
-            self.context.id_generator,
+            self.id_generator,
             "Article",
             article_id,
             "delete",
@@ -1223,6 +1211,9 @@ fn to_app_error(error: sea_orm::DbErr) -> AppError {
 mod webapi_impl {
 
     use super::{ArticleService, PublicArticleChanges};
+    use distributed_cache::DistributedCache;
+    use distributed_lock::DistributedLock;
+    use sea_orm::DatabaseConnection;
 
     use std::future::Future;
     use std::pin::Pin;
@@ -1236,8 +1227,8 @@ mod webapi_impl {
         PublicArticlePageListDto, PublicArticlePageRequest, PublicCategoryDto,
         PublicRecommendArticleRequest,
     };
+    use application_model::shared::current_user::CurrentUser;
     use application_model::shared::models::PageRequestDto;
-    use application_runtime::context::{CurrentUser, WebApiContext};
     use distributed_cache::{CacheEntryOptions, DistributedCacheExt};
     use serde::{Serialize, de::DeserializeOwned};
 
@@ -1248,14 +1239,29 @@ mod webapi_impl {
 
     /// WebAPI 宿主文章应用服务
     pub struct ArticleWebApiService<'a> {
-        /// 应用层上下文
-        context: WebApiContext<'a>,
+        articles: ArticleService<'a>,
+        db: &'a DatabaseConnection,
+        cache: Option<&'a dyn DistributedCache>,
+        distributed_lock: &'a dyn DistributedLock,
+        files: Option<FileService<'a>>,
     }
 
     impl<'a> ArticleWebApiService<'a> {
         /// 创建 WebAPI 宿主特化文章应用服务
-        pub fn new(context: WebApiContext<'a>) -> Self {
-            Self { context }
+        pub fn new(
+            articles: ArticleService<'a>,
+            db: &'a DatabaseConnection,
+            cache: Option<&'a dyn DistributedCache>,
+            distributed_lock: &'a dyn DistributedLock,
+            files: Option<FileService<'a>>,
+        ) -> Self {
+            Self {
+                articles,
+                db,
+                cache,
+                distributed_lock,
+                files,
+            }
         }
 
         async fn read_public_cache<T>(
@@ -1267,7 +1273,7 @@ mod webapi_impl {
         where
             T: DeserializeOwned + Serialize + Send + Sync,
         {
-            let Some(cache) = self.context.cache else {
+            let Some(cache) = self.cache else {
                 return load.await;
             };
 
@@ -1313,7 +1319,7 @@ mod webapi_impl {
         }
 
         async fn invalidate_public_cache(&self, scope: &str) {
-            if let Some(cache) = self.context.cache {
+            if let Some(cache) = self.cache {
                 let key = format!("{scope}:generation");
                 let generation = uuid::Uuid::new_v4().to_string();
                 if let Err(error) = cache
@@ -1349,19 +1355,14 @@ mod webapi_impl {
                 return Ok(None);
             };
             Ok(Some(
-                self.context
-                    .distributed_lock
+                self.distributed_lock
                     .lock(&format!("Site:Category:{id}"), std::time::Duration::ZERO, 1)
                     .await?,
             ))
         }
 
-        fn file_service(&self) -> Option<FileService<'a>> {
-            self.context.file.map(FileService::new)
-        }
-
         async fn attach_cover_image_list(&self, article: &mut ArticleDto) -> Result<(), AppError> {
-            let Some(file_service) = self.file_service() else {
+            let Some(file_service) = self.files.as_ref() else {
                 return Ok(());
             };
 
@@ -1387,7 +1388,7 @@ mod webapi_impl {
             &self,
             articles: &mut [ArticleDto],
         ) -> Result<(), AppError> {
-            let Some(file_service) = self.file_service() else {
+            let Some(file_service) = self.files.as_ref() else {
                 return Ok(());
             };
             let keys = articles
@@ -1410,9 +1411,7 @@ mod webapi_impl {
             &self,
             params: CategoryPageRequest,
         ) -> Result<CategoryPageListDto, AppError> {
-            ArticleService::new(self.context.app)
-                .get_category_list(params)
-                .await
+            self.articles.get_category_list(params).await
         }
 
         /// 获取栏目树形选择列表
@@ -1421,11 +1420,7 @@ mod webapi_impl {
             parent_id: Option<i64>,
         ) -> Pin<Box<dyn Future<Output = Result<Vec<CategorySelectDto>, AppError>> + Send + 'b>>
         {
-            Box::pin(async move {
-                ArticleService::new(self.context.app)
-                    .get_category_select_list(parent_id)
-                    .await
-            })
+            Box::pin(async move { self.articles.get_category_select_list(parent_id).await })
         }
 
         /// 获取单个栏目详情
@@ -1433,9 +1428,7 @@ mod webapi_impl {
             &self,
             category_id: i64,
         ) -> Result<Option<CategoryDto>, AppError> {
-            ArticleService::new(self.context.app)
-                .get_category(category_id)
-                .await
+            self.articles.get_category(category_id).await
         }
 
         /// 创建栏目并清理公开内容缓存
@@ -1445,9 +1438,7 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<String, AppError> {
             let _category = self.lock_category(dto.parent_id).await?;
-            let result = ArticleService::new(self.context.app)
-                .create_category(dto, current_user)
-                .await?;
+            let result = self.articles.create_category(dto, current_user).await?;
             self.invalidate_public_cache(CATEGORY_TREE).await;
             Ok(result)
         }
@@ -1460,7 +1451,8 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
             let _category = self.lock_category(dto.parent_id).await?;
-            let result = ArticleService::new(self.context.app)
+            let result = self
+                .articles
                 .update_category(category_id, dto, current_user)
                 .await?;
             self.invalidate_public_cache(CATEGORY_TREE).await;
@@ -1475,7 +1467,8 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
             let _category = self.lock_category(Some(category_id)).await?;
-            let result = ArticleService::new(self.context.app)
+            let result = self
+                .articles
                 .delete_category(category_id, current_user)
                 .await?;
             if result {
@@ -1489,9 +1482,7 @@ mod webapi_impl {
             &self,
             params: PageRequestDto,
         ) -> Result<ArticlePageListDto, AppError> {
-            let mut result = ArticleService::new(self.context.app)
-                .get_article_list(params)
-                .await?;
+            let mut result = self.articles.get_article_list(params).await?;
             if let Some(list) = result.list.as_mut() {
                 self.attach_cover_image_list_batch(list).await?;
             }
@@ -1500,9 +1491,7 @@ mod webapi_impl {
 
         /// 获取单篇文章详情
         pub async fn get_article(&self, article_id: i64) -> Result<Option<ArticleDto>, AppError> {
-            let mut result = ArticleService::new(self.context.app)
-                .get_article(article_id)
-                .await?;
+            let mut result = self.articles.get_article(article_id).await?;
 
             if let Some(article) = result.as_mut() {
                 self.attach_cover_image_list(article).await?;
@@ -1522,15 +1511,17 @@ mod webapi_impl {
                 .lock_category(Some(super::parse_article_category(&dto.category_id)?))
                 .await?;
             let file_service = self
-                .file_service()
+                .files
+                .as_ref()
                 .ok_or_else(|| AppError::internal("文件服务未配置"))?;
             let content_file_id_list = dto.content_file_id_list.clone();
-            let tx = begin_serializable(self.context.app.db).await?;
+            let tx = begin_serializable(self.db).await?;
             let changes = PublicArticleChanges {
                 recommendations: dto.is_display && dto.is_recommend,
                 navigation: dto.is_display,
             };
-            let result = ArticleService::new(self.context.app)
+            let result = self
+                .articles
                 .create_article_with_connection(&tx, dto, current_user)
                 .await?;
             let article_id = result
@@ -1577,12 +1568,14 @@ mod webapi_impl {
                 .lock_category(Some(super::parse_article_category(&dto.category_id)?))
                 .await?;
             let file_service = self
-                .file_service()
+                .files
+                .as_ref()
                 .ok_or_else(|| AppError::internal("文件服务未配置"))?;
             let content_file_id_list = dto.content_file_id_list.clone();
             let removed_cover_file_ids = dto.removed_cover_file_ids.clone();
-            let tx = begin_serializable(self.context.app.db).await?;
-            let changes = ArticleService::new(self.context.app)
+            let tx = begin_serializable(self.db).await?;
+            let changes = self
+                .articles
                 .update_article_with_connection(&tx, article_id, dto, current_user)
                 .await?;
             file_service
@@ -1619,10 +1612,12 @@ mod webapi_impl {
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
             let file_service = self
-                .file_service()
+                .files
+                .as_ref()
                 .ok_or_else(|| AppError::internal("文件服务未配置"))?;
-            let tx = begin_serializable(self.context.app.db).await?;
-            let changes = ArticleService::new(self.context.app)
+            let tx = begin_serializable(self.db).await?;
+            let changes = self
+                .articles
                 .delete_article_with_connection(&tx, article_id, current_user)
                 .await?;
 
@@ -1651,9 +1646,7 @@ mod webapi_impl {
             &self,
             params: PublicArticlePageRequest,
         ) -> Result<PublicArticlePageListDto, AppError> {
-            ArticleService::new(self.context.app)
-                .get_public_article_list(params)
-                .await
+            self.articles.get_public_article_list(params).await
         }
 
         /// 获取公开文章详情
@@ -1661,9 +1654,7 @@ mod webapi_impl {
             &self,
             article_id: i64,
         ) -> Result<Option<PublicArticleDetailDto>, AppError> {
-            ArticleService::new(self.context.app)
-                .get_public_article(article_id)
-                .await
+            self.articles.get_public_article(article_id).await
         }
 
         /// 获取公开栏目树并缓存根节点结果
@@ -1673,7 +1664,7 @@ mod webapi_impl {
         ) -> Pin<Box<dyn Future<Output = Result<Vec<PublicCategoryDto>, AppError>> + Send + 'b>>
         {
             Box::pin(async move {
-                let service = ArticleService::new(self.context.app);
+                let service = &self.articles;
                 let load = service.get_public_category_tree(parent_id);
                 if parent_id.is_none() {
                     self.read_public_cache(CATEGORY_TREE, "root", load).await
@@ -1688,7 +1679,7 @@ mod webapi_impl {
             &self,
             params: PublicRecommendArticleRequest,
         ) -> Result<Vec<PublicArticleListItemDto>, AppError> {
-            let service = ArticleService::new(self.context.app);
+            let service = &self.articles;
             self.read_public_cache(
                 RECOMMENDATIONS,
                 &params.take.to_string(),
@@ -1702,7 +1693,8 @@ mod webapi_impl {
             &self,
             article_id: i64,
         ) -> Result<Option<ArticleClickDto>, AppError> {
-            let result = ArticleService::new(self.context.app)
+            let result = self
+                .articles
                 .increase_public_article_click_count(article_id)
                 .await?;
             if result.is_some() {
@@ -1716,7 +1708,7 @@ mod webapi_impl {
             &self,
             article_id: i64,
         ) -> Result<Option<PublicArticleNavigationDto>, AppError> {
-            let service = ArticleService::new(self.context.app);
+            let service = &self.articles;
             self.read_public_cache(
                 NAVIGATION,
                 &article_id.to_string(),

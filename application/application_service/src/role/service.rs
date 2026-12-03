@@ -1,8 +1,11 @@
 use chrono::Utc;
+use distributed_lock::DistributedLock;
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository::{function_authorize, role, user_role};
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use sea_orm::{
     ColumnTrait, DbErr, DerivePartialModel, IntoActiveModel, PaginatorTrait, PartialModelTrait,
     QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set, prelude::DateTimeWithTimeZone,
@@ -10,7 +13,7 @@ use sea_orm::{
 };
 
 use application_interface::error::AppError;
-use application_runtime::context::{CurrentUser, RoleContext};
+use application_model::shared::current_user::CurrentUser;
 
 use crate::permission_tree::load_permission_tree;
 use crate::write_support::{build_system_create_audit_fields, page_offset};
@@ -22,14 +25,23 @@ use super::models::{
 
 /// 角色模块应用服务
 pub struct RoleService<'a> {
-    /// 角色模块上下文
-    context: RoleContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
+    role_code_lock: &'a dyn DistributedLock,
 }
 
 impl<'a> RoleService<'a> {
     /// 创建角色模块应用服务
-    pub fn new(context: RoleContext<'a>) -> Self {
-        Self { context }
+    pub fn new(
+        db: &'a DatabaseConnection,
+        id_generator: &'a IdentifierGenerator,
+        role_code_lock: &'a dyn DistributedLock,
+    ) -> Self {
+        Self {
+            db,
+            id_generator,
+            role_code_lock,
+        }
     }
 
     /// 获取角色列表
@@ -41,7 +53,7 @@ impl<'a> RoleService<'a> {
 
         let total = role::Entity::find()
             .not_deleted(role::Column::DeleteTime)
-            .count(self.context.app.db)
+            .count(self.db)
             .await
             .map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
@@ -57,7 +69,7 @@ impl<'a> RoleService<'a> {
             .order_by_desc(role::Column::Id)
             .signed_page(skip, params.page_size)
             .into_model::<RoleDetails>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -72,7 +84,7 @@ impl<'a> RoleService<'a> {
         let role_model = role::Entity::find()
             .filter(role::Column::Id.eq(role_id))
             .into_partial_model::<RoleDetails>()
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -96,7 +108,6 @@ impl<'a> RoleService<'a> {
     pub async fn create_role(&self, dto: EditRoleDto) -> Result<String, AppError> {
         Self::validate_edit_role(&dto)?;
         let guard = self
-            .context
             .role_code_lock
             .try_lock(
                 &format!("roleCode{}", dto.code),
@@ -111,7 +122,7 @@ impl<'a> RoleService<'a> {
                 .select_only()
                 .column(role::Column::Id)
                 .into_tuple::<i64>()
-                .one(self.context.app.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?
                 .is_some()
@@ -119,8 +130,6 @@ impl<'a> RoleService<'a> {
                 return Err(AppError::bad_request("角色编码已被占用"));
             }
             let role_id = self
-                .context
-                .app
                 .id_generator
                 .get_id()
                 .await
@@ -135,7 +144,7 @@ impl<'a> RoleService<'a> {
                 create_time: Set(audit.create_time),
                 delete_time: Set(None),
             }
-            .insert_versioned(self.context.app.db)
+            .insert_versioned(self.db)
             .await
             .map_err(|error| AppError::internal(format!("创建角色失败: {error}")))?;
             Ok(role_id.to_string())
@@ -149,7 +158,6 @@ impl<'a> RoleService<'a> {
     pub async fn update_role(&self, role_id: i64, dto: EditRoleDto) -> Result<bool, AppError> {
         Self::validate_edit_role(&dto)?;
         let guard = self
-            .context
             .role_code_lock
             .try_lock(
                 &format!("roleCode{}", dto.code),
@@ -165,7 +173,7 @@ impl<'a> RoleService<'a> {
                 .select_only()
                 .column(role::Column::Id)
                 .into_tuple::<i64>()
-                .one(self.context.app.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?
                 .is_some()
@@ -174,7 +182,7 @@ impl<'a> RoleService<'a> {
             }
             let model = role::Entity::find_by_id(role_id)
                 .not_deleted(role::Column::DeleteTime)
-                .one(self.context.app.db)
+                .one(self.db)
                 .await
                 .map_err(to_app_error)?
                 .ok_or_else(|| AppError::bad_request("角色不存在无法编辑"))?;
@@ -186,7 +194,7 @@ impl<'a> RoleService<'a> {
                 active.name = Set(dto.name);
                 active.remark = Set(dto.remark);
                 active
-                    .update_versioned(self.context.app.db)
+                    .update_versioned(self.db)
                     .await
                     .map_err(repository_core::versioned::write_error)?;
             }
@@ -200,7 +208,6 @@ impl<'a> RoleService<'a> {
     /// 删除角色；只软删除角色，不清理其授权或其他关联。
     pub async fn delete_role(&self, role_id: i64) -> Result<bool, AppError> {
         let _assignment = self
-            .context
             .role_code_lock
             .lock(
                 crate::write_support::ROLE_ASSIGNMENT_LOCK,
@@ -208,7 +215,7 @@ impl<'a> RoleService<'a> {
                 1,
             )
             .await?;
-        let tx = crate::write_support::begin_serializable(self.context.app.db).await?;
+        let tx = crate::write_support::begin_serializable(self.db).await?;
         let Some(model) = role::Entity::find_by_id(role_id)
             .one(&tx)
             .await
@@ -246,7 +253,7 @@ impl<'a> RoleService<'a> {
     /// 获取角色功能树
     pub async fn get_role_function(&self, role_id: i64) -> Result<Vec<RoleFunctionDto>, AppError> {
         load_permission_tree(
-            self.context.app.db,
+            self.db,
             Condition::all().add(function_authorize::Column::RoleId.eq(role_id)),
             |id, name, is_check, sign, child_list, function_list| RoleFunctionDto {
                 id,
@@ -271,20 +278,14 @@ impl<'a> RoleService<'a> {
             .filter(function_authorize::Column::RoleId.eq(dto.role_id))
             .filter(function_authorize::Column::FunctionId.eq(dto.function_id))
             .not_deleted(function_authorize::Column::DeleteTime)
-            .one(self.context.app.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
         if dto.is_check {
             if existing.is_none() {
-                let id = self
-                    .context
-                    .app
-                    .id_generator
-                    .get_id()
-                    .await
-                    .map_err(|error| {
-                        AppError::internal(format!("生成角色功能授权主键失败: {error}"))
-                    })?;
+                let id = self.id_generator.get_id().await.map_err(|error| {
+                    AppError::internal(format!("生成角色功能授权主键失败: {error}"))
+                })?;
                 function_authorize::ActiveModel {
                     row_version: Default::default(),
                     id: Set(id),
@@ -298,7 +299,7 @@ impl<'a> RoleService<'a> {
                     update_user_id: Set(None),
                     delete_user_id: Set(None),
                 }
-                .insert_versioned(self.context.app.db)
+                .insert_versioned(self.db)
                 .await
                 .map_err(|error| AppError::internal(format!("设置角色功能失败: {error}")))?;
             }
@@ -307,7 +308,7 @@ impl<'a> RoleService<'a> {
             active.delete_time = Set(Some(Utc::now().into()));
             active.delete_user_id = Set(Some(current_user.user_id));
             active
-                .update_versioned(self.context.app.db)
+                .update_versioned(self.db)
                 .await
                 .map_err(repository_core::versioned::write_error)?;
         }
@@ -320,7 +321,7 @@ impl<'a> RoleService<'a> {
             .select_only()
             .columns([role::Column::Id, role::Column::Name])
             .into_tuple::<(i64, String)>()
-            .all(self.context.app.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?;
 

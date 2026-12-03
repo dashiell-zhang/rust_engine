@@ -1,5 +1,7 @@
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use std::collections::HashMap;
 
 use repository::app_setting;
@@ -9,7 +11,7 @@ use sea_orm::{
 use serde_json::json;
 
 use application_interface::error::AppError;
-use application_runtime::context::{AppContext, CurrentUser};
+use application_model::shared::current_user::CurrentUser;
 
 use crate::write_support::{
     begin_transaction, build_system_create_audit_fields, write_data_update_log_with_connection,
@@ -28,20 +30,19 @@ const SITE_SEO_KEYWORDS_LEGACY_KEY: &str = "SeoKeyWords";
 
 /// 站点信息应用服务
 pub struct SiteService<'a> {
-    /// 应用层上下文
-    context: AppContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
 }
 
 impl<'a> SiteService<'a> {
     /// 创建站点信息应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { context }
+    pub fn new(db: &'a DatabaseConnection, id_generator: &'a IdentifierGenerator) -> Self {
+        Self { db, id_generator }
     }
 
     /// 获取站点信息
     pub async fn get_site(&self) -> Result<SiteDto, AppError> {
-        self.get_site_without_cache_by_connection(self.context.db)
-            .await
+        self.get_site_without_cache_by_connection(self.db).await
     }
 
     /// 编辑站点信息
@@ -85,7 +86,7 @@ impl<'a> SiteService<'a> {
             ("FootCode", normalize_site_setting_value(dto.foot_code)),
         ];
 
-        let tx = begin_transaction(self.context.db).await?;
+        let tx = begin_transaction(self.db).await?;
         for (key, value) in &values {
             if let Some(value) = value.as_deref() {
                 self.upsert_site_setting(&tx, key, value).await?;
@@ -95,7 +96,7 @@ impl<'a> SiteService<'a> {
         let after_site = self.get_site_without_cache_by_connection(&tx).await?;
         write_data_update_log_with_connection(
             &tx,
-            self.context.id_generator,
+            self.id_generator,
             "AppSetting",
             0,
             "update_site",
@@ -113,8 +114,7 @@ impl<'a> SiteService<'a> {
 
     /// 获取不走缓存的站点信息
     async fn get_site_without_cache(&self) -> Result<SiteDto, AppError> {
-        self.get_site_without_cache_by_connection(self.context.db)
-            .await
+        self.get_site_without_cache_by_connection(self.db).await
     }
 
     /// 通过指定连接获取不走缓存的站点信息
@@ -165,7 +165,7 @@ impl<'a> SiteService<'a> {
                     .map_err(|error| AppError::internal(format!("更新站点配置失败: {error}")))?;
             }
             None => {
-                let setting_id = self.context.id_generator.get_id().await.map_err(|error| {
+                let setting_id = self.id_generator.get_id().await.map_err(|error| {
                     AppError::internal(format!("生成站点配置主键失败: {error}"))
                 })?;
                 // 站点配置属于系统初始化写入 这里统一走系统审计字段
@@ -236,24 +236,23 @@ mod webapi_impl {
     use super::SiteService;
 
     use application_interface::error::AppError;
+    use application_model::shared::current_user::CurrentUser;
     use application_model::site::models::{EditSiteDto, SiteDto};
-    use application_runtime::context::{CurrentUser, WebApiContext};
 
     /// WebAPI 宿主站点应用服务
     pub struct SiteWebApiService<'a> {
-        /// 应用层上下文
-        context: WebApiContext<'a>,
+        site: SiteService<'a>,
     }
 
     impl<'a> SiteWebApiService<'a> {
         /// 创建 WebAPI 宿主特化站点应用服务
-        pub fn new(context: WebApiContext<'a>) -> Self {
-            Self { context }
+        pub fn new(site: SiteService<'a>) -> Self {
+            Self { site }
         }
 
         /// 获取站点信息
         pub async fn get_site(&self) -> Result<SiteDto, AppError> {
-            SiteService::new(self.context.app).get_site().await
+            self.site.get_site().await
         }
 
         /// 更新站点信息
@@ -262,9 +261,7 @@ mod webapi_impl {
             dto: EditSiteDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            SiteService::new(self.context.app)
-                .update_site(dto, current_user)
-                .await
+            self.site.update_site(dto, current_user).await
         }
     }
 }

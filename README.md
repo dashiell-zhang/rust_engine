@@ -104,13 +104,14 @@ docker compose exec -T dev cargo build --workspace --locked
 
 [按场景查找全部 crate](docs/components.md)，其中包含角色编辑、客户端请求和后台消息的阅读顺序。
 
+工作区包含 47 个包，其中 45 个提供库目标（含一个过程宏），两个仅提供可执行入口。应用服务通过构造函数接收各自使用的依赖。
+
 | 目录 | 放什么 |
 | --- | --- |
 | `presentation/*` | API 与任务入口、处理器、功能注册、具体组件选择 |
 | `project_core/*` | 共享 WebAPI 和任务宿主 |
 | `application/application_model` | DTO 和业务模型 |
 | `application/application_interface` | 跨宿主业务服务契约 |
-| `application/application_runtime` | 应用服务运行上下文 |
 | `application/application_service*` | 业务用例与编排 |
 | `repository` | 业务实体、关系与查询 |
 | `infrastructure/*` | 可独立复用的组件及提供商实现 |

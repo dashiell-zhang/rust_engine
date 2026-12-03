@@ -18,7 +18,7 @@ impl AuthorizeService<'_> {
         mut seed: AuthorizeSeedData,
     ) -> Result<AuthorizeSeedResult, AppError> {
         seed.admin_user.phone = seed.admin_user.phone.trim().to_owned();
-        let locks = self.context.authorize_lock;
+        let locks = self.authorize_lock;
         let _roles = locks
             .lock(
                 crate::write_support::ROLE_ASSIGNMENT_LOCK,
@@ -41,7 +41,7 @@ impl AuthorizeService<'_> {
                     .map_err(crate::write_support::phone_lock_error)?,
             )
         };
-        let tx = crate::write_support::begin_serializable(self.context.app.db).await?;
+        let tx = crate::write_support::begin_serializable(self.db).await?;
         let existing = user::Entity::find_with_deleted()
             .filter(user::Column::UserName.eq(&seed.admin_user.user_name))
             .one(&tx)
@@ -64,9 +64,7 @@ impl AuthorizeService<'_> {
     }
 
     async fn seed_id(&self) -> Result<i64, DbErr> {
-        self.context
-            .app
-            .id_generator
+        self.id_generator
             .get_id()
             .await
             .map_err(|error| DbErr::Custom(format!("生成初始化数据主键失败: {error}")))

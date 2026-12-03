@@ -8,7 +8,6 @@ file_storage_support = { path = "../file_storage_support" }
 repository_core = { path = "../../infrastructure/repository_core" }
 file_storage = { path = "../../infrastructure/file_storage", default-features = false }
 http_client = { path = "../../infrastructure/http_client" }
-application_runtime = { path = "../../application/application_runtime" }
 webapi_support = { path = "../webapi_support", features = ["llm"] }
 event_bus = { path = "../../infrastructure/event_bus" }
 event_bus_redis = { path = "../../infrastructure/event_bus_redis" }

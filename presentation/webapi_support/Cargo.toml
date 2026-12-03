@@ -11,7 +11,6 @@ llm = ["dep:application_service_llm", "dep:llm", "dep:http_client"]
 llm = { path = "../../infrastructure/llm", optional = true }
 http_client = { path = "../../infrastructure/http_client", optional = true }
 file_storage = { path = "../../infrastructure/file_storage", default-features = false }
-application_runtime = { path = "../../application/application_runtime" }
 application_model = { path = "../../application/application_model" }
 webapi_core = { path = "../../project_core/webapi_core" }
 application_interface = { path = "../../application/application_interface" }

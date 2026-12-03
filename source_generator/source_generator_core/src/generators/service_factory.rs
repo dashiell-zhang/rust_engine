@@ -31,8 +31,8 @@ pub(crate) struct DirectServiceFactoryInput {
 
 /// 直接服务工厂分组
 pub(crate) struct DirectServiceFactoryGroup {
-    /// 构建服务时使用的上下文表达式
-    context_expr: Expr,
+    /// 构建服务时使用的构造函数参数
+    arguments: Punctuated<Expr, Token![,]>,
 
     /// 当前分组下的服务清单
     registrations: Vec<ServiceFactoryRegistration>,
@@ -187,9 +187,9 @@ impl Parse for ServiceFactoryGroup {
 impl Parse for DirectServiceFactoryGroup {
     /// 解析直接服务工厂分组
     fn parse(input: ParseStream) -> syn::Result<Self> {
-        let context_content;
-        parenthesized!(context_content in input);
-        let context_expr = context_content.parse::<Expr>()?;
+        let arguments_content;
+        parenthesized!(arguments_content in input);
+        let arguments = Punctuated::parse_terminated(&arguments_content)?;
 
         let registrations_content;
         braced!(registrations_content in input);
@@ -200,7 +200,7 @@ impl Parse for DirectServiceFactoryGroup {
         .collect::<Vec<_>>();
 
         Ok(Self {
-            context_expr,
+            arguments,
             registrations,
         })
     }
@@ -295,20 +295,19 @@ pub(crate) fn expand_direct_service_factory(
     let contract = input.contract.map(|contract| quote!(#contract for));
 
     let methods = input.groups.into_iter().flat_map(|group| {
-        let context_expr = group.context_expr;
+        let arguments = group.arguments;
         let visibility = visibility.clone();
         group.registrations.into_iter().map(move |registration| {
             let method_name = registration.method_name;
             let service_type = registration.service_type;
             let (return_type, constructor) =
                 service_factory_return(&service_type, registration.contract_type);
-            let context_expr = context_expr.clone();
             let doc_text = format!("创建 {} 应用服务", method_name);
 
             quote! {
                 #[doc = #doc_text]
                 #visibility fn #method_name(&self) -> #return_type {
-                    #constructor(<#service_type>::new(#context_expr))
+                    #constructor(<#service_type>::new(#arguments))
                 }
             }
         })

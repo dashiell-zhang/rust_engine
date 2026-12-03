@@ -281,7 +281,7 @@ pub fn generate_service_factory(item: TokenStream) -> TokenStream {
 
 /// 为具体适配器生成直接服务工厂方法
 ///
-/// 适用于非泛型状态提供器场景，例如 WebApiApplicationAdapter
+/// 每组圆括号内按构造函数顺序列出参数表达式，同组服务复用这组声明。
 /// 注册项可追加 `=> dyn Contract + 'a`，由适配器选择实现，调用方只获得契约。
 #[proc_macro]
 pub fn generate_direct_service_factory(item: TokenStream) -> TokenStream {

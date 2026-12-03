@@ -1,7 +1,9 @@
+use identifier_generator::IdentifierGenerator;
 use repository::extensions::SoftDeleteQueryExt;
 use repository::link;
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
+use sea_orm::DatabaseConnection;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, DerivePartialModel, IntoActiveModel, PaginatorTrait,
     PartialModelTrait, QueryFilter, QueryOrder, QuerySelect, Set, prelude::DateTimeWithTimeZone,
@@ -9,25 +11,26 @@ use sea_orm::{
 use serde_json::json;
 
 use application_interface::error::AppError;
-use application_runtime::context::{AppContext, CurrentUser};
+use application_model::shared::current_user::CurrentUser;
 
 use crate::user::models::PageListDto;
 use crate::write_support::{
-    apply_soft_delete_audit_fields, build_create_audit_fields, page_offset, write_data_update_log,
+    apply_soft_delete_audit_fields, build_create_audit_fields, page_offset,
+    write_data_update_log_with_connection,
 };
 
 use super::models::{EditLinkDto, LinkDto, LinkPageListDto, LinkPageRequest, PublicLinkDto};
 
 /// 友情链接应用服务
 pub struct LinkService<'a> {
-    /// 应用层上下文
-    context: AppContext<'a>,
+    db: &'a DatabaseConnection,
+    id_generator: &'a IdentifierGenerator,
 }
 
 impl<'a> LinkService<'a> {
     /// 创建友情链接应用服务
-    pub fn new(context: AppContext<'a>) -> Self {
-        Self { context }
+    pub fn new(db: &'a DatabaseConnection, id_generator: &'a IdentifierGenerator) -> Self {
+        Self { db, id_generator }
     }
 
     /// 获取友情链接分页列表
@@ -39,11 +42,7 @@ impl<'a> LinkService<'a> {
 
         let query = link::Entity::find().not_deleted(link::Column::DeleteTime);
 
-        let total = query
-            .clone()
-            .count(self.context.db)
-            .await
-            .map_err(to_app_error)?;
+        let total = query.clone().count(self.db).await.map_err(to_app_error)?;
         let total = repository_core::pagination::count_i32(total).map_err(to_app_error)?;
 
         if skip >= total {
@@ -58,7 +57,7 @@ impl<'a> LinkService<'a> {
             .order_by_desc(link::Column::Id)
             .signed_page(skip, params.page_size)
             .into_model::<LinkDetails>()
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)?
             .into_iter()
@@ -76,7 +75,7 @@ impl<'a> LinkService<'a> {
         let model = link::Entity::find()
             .filter(link::Column::Id.eq(link_id))
             .into_partial_model::<LinkDetails>()
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -89,7 +88,7 @@ impl<'a> LinkService<'a> {
             .not_deleted(link::Column::DeleteTime)
             .order_by_asc(link::Column::Sort)
             .order_by_desc(link::Column::Id)
-            .all(self.context.db)
+            .all(self.db)
             .await
             .map_err(to_app_error)
             .map(|items| {
@@ -109,7 +108,6 @@ impl<'a> LinkService<'a> {
         validate_edit_link(&dto)?;
 
         let id = self
-            .context
             .id_generator
             .get_id()
             .await
@@ -135,12 +133,13 @@ impl<'a> LinkService<'a> {
         };
 
         model
-            .insert_versioned(self.context.db)
+            .insert_versioned(self.db)
             .await
             .map_err(|e| AppError::internal(format!("创建链接失败: {e}")))?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Link",
             id,
             "create",
@@ -169,7 +168,7 @@ impl<'a> LinkService<'a> {
         let model = link::Entity::find()
             .filter(link::Column::Id.eq(link_id))
             .not_deleted(link::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -191,15 +190,16 @@ impl<'a> LinkService<'a> {
         let changed = active.is_changed();
 
         let updated_model = active
-            .update_versioned(self.context.db)
+            .update_versioned(self.db)
             .await
             .map_err(repository_core::versioned::write_error)?;
         if !changed {
             return Ok(true);
         }
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Link",
             link_id,
             "update",
@@ -226,7 +226,7 @@ impl<'a> LinkService<'a> {
         let model = link::Entity::find()
             .filter(link::Column::Id.eq(link_id))
             .not_deleted(link::Column::DeleteTime)
-            .one(self.context.db)
+            .one(self.db)
             .await
             .map_err(to_app_error)?;
 
@@ -248,12 +248,13 @@ impl<'a> LinkService<'a> {
         );
 
         active
-            .update_versioned(self.context.db)
+            .update_versioned(self.db)
             .await
             .map_err(repository_core::versioned::write_error)?;
 
-        write_data_update_log(
-            self.context,
+        write_data_update_log_with_connection(
+            self.db,
+            self.id_generator,
             "Link",
             link_id,
             "delete",
@@ -324,24 +325,25 @@ fn to_app_error(error: sea_orm::DbErr) -> AppError {
 #[allow(clippy::collapsible_if)]
 mod webapi_impl {
     use super::LinkService;
+    use distributed_cache::DistributedCache;
 
     use application_interface::error::AppError;
     use application_model::link::models::{
         EditLinkDto, LinkDto, LinkPageListDto, LinkPageRequest, PublicLinkDto,
     };
-    use application_runtime::context::{CurrentUser, WebApiContext};
+    use application_model::shared::current_user::CurrentUser;
     use distributed_cache::{CacheEntryOptions, DistributedCacheExt};
 
     /// WebAPI 宿主友情链接应用服务
     pub struct LinkWebApiService<'a> {
-        /// 应用层上下文
-        context: WebApiContext<'a>,
+        links: LinkService<'a>,
+        cache: Option<&'a dyn DistributedCache>,
     }
 
     impl<'a> LinkWebApiService<'a> {
         /// 创建 WebAPI 宿主特化友情链接应用服务
-        pub fn new(context: WebApiContext<'a>) -> Self {
-            Self { context }
+        pub fn new(links: LinkService<'a>, cache: Option<&'a dyn DistributedCache>) -> Self {
+            Self { links, cache }
         }
 
         /// 公开友情链接缓存键
@@ -354,19 +356,17 @@ mod webapi_impl {
             &self,
             params: LinkPageRequest,
         ) -> Result<LinkPageListDto, AppError> {
-            LinkService::new(self.context.app)
-                .get_link_list(params)
-                .await
+            self.links.get_link_list(params).await
         }
 
         /// 获取单个友情链接
         pub async fn get_link(&self, link_id: i64) -> Result<Option<LinkDto>, AppError> {
-            LinkService::new(self.context.app).get_link(link_id).await
+            self.links.get_link(link_id).await
         }
 
         /// 获取公开友情链接列表并缓存结果
         pub async fn get_public_link_list(&self) -> Result<Vec<PublicLinkDto>, AppError> {
-            if let Some(cache) = self.context.cache
+            if let Some(cache) = self.cache
                 && let Some(cached_value) = cache.get_string(Self::public_link_cache_key()).await?
             {
                 let cached_list = serde_json::from_str::<Vec<PublicLinkDto>>(&cached_value)
@@ -376,11 +376,9 @@ mod webapi_impl {
                 return Ok(cached_list);
             }
 
-            let list = LinkService::new(self.context.app)
-                .get_public_link_list()
-                .await?;
+            let list = self.links.get_public_link_list().await?;
 
-            if let Some(cache) = self.context.cache {
+            if let Some(cache) = self.cache {
                 let cache_value = serde_json::to_string(&list).map_err(|error| {
                     AppError::internal(format!("序列化友情链接缓存失败: {error}"))
                 })?;
@@ -402,9 +400,7 @@ mod webapi_impl {
             dto: EditLinkDto,
             current_user: &CurrentUser,
         ) -> Result<String, AppError> {
-            let result = LinkService::new(self.context.app)
-                .create_link(dto, current_user)
-                .await?;
+            let result = self.links.create_link(dto, current_user).await?;
             self.invalidate_public_link_cache().await;
             Ok(result)
         }
@@ -416,9 +412,7 @@ mod webapi_impl {
             dto: EditLinkDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            let result = LinkService::new(self.context.app)
-                .update_link(link_id, dto, current_user)
-                .await?;
+            let result = self.links.update_link(link_id, dto, current_user).await?;
             self.invalidate_public_link_cache().await;
             Ok(result)
         }
@@ -429,16 +423,14 @@ mod webapi_impl {
             link_id: i64,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            let result = LinkService::new(self.context.app)
-                .delete_link(link_id, current_user)
-                .await?;
+            let result = self.links.delete_link(link_id, current_user).await?;
             self.invalidate_public_link_cache().await;
             Ok(result)
         }
 
         /// 删除公开友情链接缓存
         async fn invalidate_public_link_cache(&self) {
-            if let Some(cache) = self.context.cache {
+            if let Some(cache) = self.cache {
                 let _ = cache.remove(Self::public_link_cache_key()).await;
             }
         }
