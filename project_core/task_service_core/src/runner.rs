@@ -450,7 +450,9 @@ impl TaskServiceRunner {
             }
         };
         let late = now - next;
-        if late > chrono::Duration::milliseconds(256) {
+        if late
+            > chrono::Duration::milliseconds(crate::settings::SCHEDULE_GRACE_MILLISECONDS.into())
+        {
             *last = now;
             return None;
         }

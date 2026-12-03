@@ -15,8 +15,10 @@ use async_trait::async_trait;
 use dashmap::DashMap;
 use distributed_cache::options::{CacheMetadata, validate_key};
 use distributed_cache::{CacheEntryOptions, CacheError, DistributedCache, DistributedCacheEntry};
-use std::sync::Arc;
-use std::time::SystemTime;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+const SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 
 /// 内存缓存记录
 #[derive(Clone)]
@@ -35,6 +37,8 @@ struct CacheRecord {
 pub struct InMemoryCache {
     /// 缓存记录表
     records: Arc<DashMap<String, CacheRecord>>,
+    /// 正常访问触发清理；计时锁仅允许一个调用者扫描
+    last_sweep: Mutex<Instant>,
 }
 
 impl InMemoryCache {
@@ -42,6 +46,18 @@ impl InMemoryCache {
     pub fn new() -> Self {
         Self {
             records: Arc::new(DashMap::new()),
+            last_sweep: Mutex::new(Instant::now()),
+        }
+    }
+
+    fn sweep_if_due(&self) {
+        if let Ok(mut last) = self.last_sweep.try_lock()
+            && last.elapsed() >= SWEEP_INTERVAL
+        {
+            let now = SystemTime::now();
+            self.records
+                .retain(|_, record| !record.metadata.is_expired(now));
+            *last = Instant::now();
         }
     }
 }
@@ -63,6 +79,7 @@ impl DistributedCache for InMemoryCache {
         options: CacheEntryOptions,
     ) -> Result<(), CacheError> {
         validate_key(key)?;
+        self.sweep_if_due();
 
         let now = SystemTime::now();
         let metadata = options.to_metadata(now)?;
@@ -80,6 +97,7 @@ impl DistributedCache for InMemoryCache {
     /// 获取包含元数据的字节缓存
     async fn get_entry(&self, key: &str) -> Result<Option<DistributedCacheEntry>, CacheError> {
         validate_key(key)?;
+        self.sweep_if_due();
 
         let now = SystemTime::now();
         let Some(mut record) = self.records.get_mut(key) else {
@@ -88,7 +106,8 @@ impl DistributedCache for InMemoryCache {
 
         if record.metadata.is_expired(now) {
             drop(record);
-            self.records.remove(key);
+            self.records
+                .remove_if(key, |_, current| current.metadata.is_expired(now));
             return Ok(None);
         }
 
@@ -102,6 +121,7 @@ impl DistributedCache for InMemoryCache {
     /// 删除缓存
     async fn remove(&self, key: &str) -> Result<(), CacheError> {
         validate_key(key)?;
+        self.sweep_if_due();
         self.records.remove(key);
         Ok(())
     }

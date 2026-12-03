@@ -67,7 +67,7 @@ async fn sync(&self, id: i64) -> Result<(), AppError> {
 
 缓存仅保存成功值，TTL 从写入时计算，默认六十秒。成功类型需支持序列化与反序列化。回源时通过锁避免重复加载；缓存或锁故障会降级为业务调用。`Result<(), E>` 或 `cache_value = false` 不生成缓存逻辑。
 
-并发限制默认为一个名额、非阻塞；`is_use_parameter = true` 将参数纳入锁键。`is_block`、`is_use_parameter` 使用布尔字面量，`semaphore` 和 `expiry_seconds` 使用整数字面量。这两个宏会管理持锁期间的续期和正常释放。
+并发限制默认允许一个调用进入。同一锁键的名额已满时，默认等待可用名额；设置 `is_block = true` 会立即拒绝本次调用。`is_use_parameter = true` 将参数纳入锁键。`is_block`、`is_use_parameter` 使用布尔字面量，`semaphore` 和 `expiry_seconds` 使用整数字面量。这两个宏会管理持锁期间的续期和正常释放。
 
 ## 稳定方法键与参数键
 

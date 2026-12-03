@@ -163,16 +163,18 @@ impl AppSmsSender for TencentSmsSender {
             })?;
 
         let status = response.status();
-        let body = response
-            .text()
-            .await
-            .map_err(|_| AppError::internal("腾讯云短信响应读取失败"))?;
-
+        let body = response.text().await;
         if status != reqwest::StatusCode::OK {
+            let reason = body
+                .ok()
+                .and_then(|text| serde_json::from_str::<TencentSmsResponseEnvelope>(&text).ok())
+                .map(|payload| payload.response.rejection_reason())
+                .unwrap_or_default();
             return Err(AppError::internal(format!(
-                "腾讯云短信 HTTP 请求失败: {status}"
+                "腾讯云短信 HTTP 请求失败: {status}{reason}"
             )));
         }
+        let body = body.map_err(|_| AppError::internal("腾讯云短信响应读取失败"))?;
         let payload: TencentSmsResponseEnvelope = serde_json::from_str(&body)
             .map_err(|_| AppError::internal("腾讯云短信响应格式无效"))?;
         payload.response.ensure_accepted()
@@ -228,9 +230,30 @@ struct SendStatus {
 }
 
 impl TencentSmsResponse {
+    /// 账户错误优先于号码状态，仅报告可识别的业务码
+    fn rejection_reason(&self) -> &'static str {
+        let code = if let Some(error) = &self.error {
+            error.get("Code").and_then(serde_json::Value::as_str)
+        } else if let Some([Some(status)]) = self.send_status_set.as_deref() {
+            status.code.as_deref()
+        } else {
+            None
+        };
+        match code {
+            Some("FailedOperation.TemplateParamSetNotMatchApprovedTemplate") => {
+                " (FailedOperation.TemplateParamSetNotMatchApprovedTemplate)"
+            }
+            Some("LimitExceeded.PhoneNumberDailyLimit") => " (LimitExceeded.PhoneNumberDailyLimit)",
+            _ => "",
+        }
+    }
+
     fn ensure_accepted(&self) -> Result<(), AppError> {
         if self.error.is_some() {
-            return Err(AppError::internal("腾讯云短信 API 返回错误"));
+            return Err(AppError::internal(format!(
+                "腾讯云短信 API 返回错误{}",
+                self.rejection_reason()
+            )));
         }
         let statuses = self.send_status_set.as_deref().unwrap_or_default();
         let [status] = statuses else {
@@ -240,7 +263,10 @@ impl TencentSmsResponse {
         };
         let code = status.as_ref().and_then(|item| item.code.as_deref());
         if code != Some("Ok") {
-            return Err(AppError::internal("腾讯云短信未获受理"));
+            return Err(AppError::internal(format!(
+                "腾讯云短信未获受理{}",
+                self.rejection_reason()
+            )));
         }
         Ok(())
     }

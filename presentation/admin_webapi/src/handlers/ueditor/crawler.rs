@@ -8,7 +8,10 @@ use std::{
 
 use application_model::file::models::UploadFileDto;
 use application_runtime::context::CurrentUser;
-use common::{io_helper::TemporaryFileGuard, string_helper::is_public_ip_address};
+use common::{
+    cancellation::CancellationToken, io_helper::TemporaryFileGuard,
+    string_helper::is_public_ip_address,
+};
 use http_client::HttpClientFactory;
 use reqwest::{Response, Url, header, redirect::Policy};
 use tokio::{fs, io::AsyncWriteExt};
@@ -25,14 +28,25 @@ pub(super) async fn fetch(
     user: &CurrentUser,
     source: &str,
     key: i64,
-) -> UeditorCrawlerItem {
+    cancellation: &CancellationToken,
+) -> Option<UeditorCrawlerItem> {
     let mut item = UeditorCrawlerItem {
         state: String::new(),
         source: source.into(),
         url: None,
         file_id: None,
     };
-    match fetch_and_save(state, user, source, key).await {
+    let downloaded = cancellation
+        .run_until_cancelled(download(state, source))
+        .await?;
+    if cancellation.is_cancelled() {
+        return None;
+    }
+    let result = match downloaded {
+        Ok((name, file)) => save(state, user, key, name, file).await,
+        Err(error) => Err(error),
+    };
+    match result {
         Ok((file_id, url)) => {
             item.state = "SUCCESS".into();
             item.file_id = Some(file_id);
@@ -40,15 +54,10 @@ pub(super) async fn fetch(
         }
         Err(error) => item.state = error,
     }
-    item
+    Some(item)
 }
 
-async fn fetch_and_save(
-    state: &AppState,
-    user: &CurrentUser,
-    source: &str,
-    key: i64,
-) -> Result<(String, String), String> {
+async fn download(state: &AppState, source: &str) -> Result<(String, TemporaryFileGuard), String> {
     let url = Url::parse(source.trim()).map_err(|_| "INVALID_Url".to_string())?;
     if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
         return Err("INVALID_Url".into());
@@ -116,7 +125,16 @@ async fn fetch_and_save(
         output.write_all(&chunk).await.map_err(crawl_error)?;
     }
     output.flush().await.map_err(crawl_error)?;
-    drop(output);
+    Ok((file_name.to_owned(), guard))
+}
+
+async fn save(
+    state: &AppState,
+    user: &CurrentUser,
+    key: i64,
+    file_name: String,
+    guard: TemporaryFileGuard,
+) -> Result<(String, String), String> {
     let service = state
         .services()
         .file()
@@ -128,7 +146,7 @@ async fn fetch_and_save(
                 key: Some(key),
                 sign: "content-remote-image".into(),
                 is_public_read: true,
-                file_name: file_name.into(),
+                file_name,
                 temp_file_path: guard.path().to_string_lossy().into_owned(),
             },
             user,

@@ -13,6 +13,7 @@ use std::{
 };
 use tokio::fs;
 use webapi_core::extract::{Json, Query};
+use webapi_core::request_cancellation::RequestCancellation;
 use webapi_core::{auth::UserContext, error::AppError};
 use webapi_support::WebApiApplicationExt;
 
@@ -456,8 +457,19 @@ async fn handle_crawl_image_request(
     request: Request,
     upload_key: i64,
 ) -> Result<Response, AppError> {
-    let form = form::read(request, &app_state, None)
+    let cancellation = request
+        .extensions()
+        .get::<RequestCancellation>()
+        .cloned()
+        .unwrap_or_default();
+    let Some(form) = cancellation
+        .0
+        .run_until_cancelled(form::read(request, &app_state, None))
         .await
+    else {
+        return Ok(RequestCancellation::closed_response());
+    };
+    let form = form
         .map_err(|error| AppError::from(application_interface::error::AppError::internal(error)))?;
     let sources = form.values("source[]");
 
@@ -470,7 +482,18 @@ async fn handle_crawl_image_request(
 
     let mut items = Vec::with_capacity(sources.len());
     for source in sources {
-        items.push(crawler::fetch(&app_state, &current_user, source, upload_key).await);
+        let Some(item) = crawler::fetch(
+            &app_state,
+            &current_user,
+            source,
+            upload_key,
+            &cancellation.0,
+        )
+        .await
+        else {
+            return Ok(RequestCancellation::closed_response());
+        };
+        items.push(item);
     }
 
     Ok(Json(json!({

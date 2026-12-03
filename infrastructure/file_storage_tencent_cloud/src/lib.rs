@@ -210,10 +210,14 @@ impl AppFileStorage for TencentCosFileStorage {
     /// 下载文件
     async fn file_download(&self, remote_path: &str, local_path: &str) -> Result<bool, AppError> {
         let target = Path::new(local_path);
+        if local_path.ends_with(std::path::is_separator)
+            || fs::metadata(target).await.is_ok_and(|meta| meta.is_dir())
+        {
+            return Err(AppError::internal("腾讯云 COS 下载目标缺少文件名"));
+        }
         let name = target
             .file_name()
             .and_then(|name| name.to_str())
-            .filter(|_| !local_path.ends_with(std::path::is_separator))
             .ok_or_else(|| AppError::internal("腾讯云 COS 下载目标缺少文件名"))?;
         let directory = target
             .parent()

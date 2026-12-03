@@ -174,8 +174,9 @@ impl AppSmsSender for AliyunSmsSender {
             })?;
         let status = response.status();
         if !status.is_success() {
+            let reason = http_rejection_reason(response).await;
             return Err(AppError::internal(format!(
-                "阿里云短信 HTTP 请求失败: {status}"
+                "阿里云短信 HTTP 请求失败: {status}{reason}"
             )));
         }
         let submission: AliyunSmsResponse = response
@@ -199,10 +200,40 @@ struct AliyunSmsResponse {
     _message: Option<String>,
 }
 
+/// HTTP 失败时只读取小型诊断响应，正文不完整或超限仍保留 HTTP 状态
+async fn http_rejection_reason(mut response: reqwest::Response) -> &'static str {
+    const MAX_ERROR_BODY: usize = 8192;
+    let mut body = Vec::new();
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) if chunk.len() <= MAX_ERROR_BODY - body.len() => {
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            _ => return "",
+        }
+    }
+    serde_json::from_slice::<AliyunSmsResponse>(&body)
+        .map(|submission| submission.rejection_reason())
+        .unwrap_or_default()
+}
+
 impl AliyunSmsResponse {
+    /// 仅将已知业务码写入诊断，避免输出供应商自由文本
+    fn rejection_reason(&self) -> &'static str {
+        match self.code.as_deref() {
+            Some("isv.TEMPLATE_PARAMS_ILLEGAL") => " (isv.TEMPLATE_PARAMS_ILLEGAL)",
+            Some("isv.BUSINESS_LIMIT_CONTROL") => " (isv.BUSINESS_LIMIT_CONTROL)",
+            _ => "",
+        }
+    }
+
     fn ensure_accepted(&self) -> Result<(), AppError> {
         if self.code.as_deref() != Some("OK") {
-            return Err(AppError::internal("阿里云短信未获受理"));
+            return Err(AppError::internal(format!(
+                "阿里云短信未获受理{}",
+                self.rejection_reason()
+            )));
         }
         Ok(())
     }

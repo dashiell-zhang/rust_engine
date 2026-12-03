@@ -3,6 +3,9 @@ use identifier_generator::IdentifierGeneratorSettings;
 use logger::LoggerSettings;
 use serde::Deserialize;
 
+/// 定时任务允许的触发延迟，也是轮询间隔的上限
+pub(crate) const SCHEDULE_GRACE_MILLISECONDS: u16 = 256;
+
 /// 入口拥有的配置校验，不绑定具体业务组件。
 pub type ValidateConfiguration = fn(&Settings) -> Result<(), String>;
 
@@ -291,16 +294,24 @@ impl Settings {
             settings.cache.prefix = profile.host_name.to_string();
         }
 
-        if settings.poll.schedule_interval_seconds.is_some()
-            && settings.poll.schedule_interval_milliseconds
-                == default_schedule_interval_milliseconds()
-        {
-            settings.poll.schedule_interval_milliseconds = settings
-                .poll
-                .schedule_interval_seconds
-                .filter(|value| *value > 0)
-                .map(|value| value.saturating_mul(1000))
-                .unwrap_or_else(default_schedule_interval_milliseconds);
+        let poll = &settings.poll;
+        let seconds = poll.schedule_interval_seconds.filter(|&value| {
+            value > 0
+                && (poll.schedule_interval_milliseconds == 0
+                    || poll.schedule_interval_milliseconds
+                        == default_schedule_interval_milliseconds())
+        });
+        let interval = seconds
+            .map(|value| value.saturating_mul(1000))
+            .unwrap_or_else(|| poll.resolved_schedule_interval_milliseconds());
+        if interval > u64::from(SCHEDULE_GRACE_MILLISECONDS) {
+            let setting = match seconds {
+                Some(value) => format!("poll.schedule_interval_seconds = {value}"),
+                None => format!("poll.schedule_interval_milliseconds = {interval}"),
+            };
+            panic!(
+                "{setting} 的有效轮询间隔为 {interval} 毫秒，最大允许 {SCHEDULE_GRACE_MILLISECONDS} 毫秒"
+            );
         }
 
         if let Some(validate) = profile.validate_configuration {

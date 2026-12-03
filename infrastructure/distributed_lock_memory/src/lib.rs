@@ -3,7 +3,7 @@ use dashmap::DashMap;
 use distributed_lock::{DistributedLock, LockError, LockGuard};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 /// 等待锁时的最大轮询间隔
 const RETRY_INTERVAL: Duration = Duration::from_millis(100);
@@ -23,6 +23,7 @@ struct LockGroupLifecycle {
 /// 锁分组，管理同一 key 下的所有信号量槽位
 struct LockGroup {
     holders: Mutex<u32>,
+    slot_released: Notify,
 
     /// 分组生命周期状态
     lifecycle: Mutex<LockGroupLifecycle>,
@@ -33,6 +34,7 @@ impl LockGroup {
     fn new() -> Arc<Self> {
         Arc::new(Self {
             holders: Mutex::new(0),
+            slot_released: Notify::new(),
             lifecycle: Mutex::new(LockGroupLifecycle {
                 reference_count: 0,
                 removed: false,
@@ -46,6 +48,7 @@ struct GroupPermit(Arc<LockGroup>);
 impl Drop for GroupPermit {
     fn drop(&mut self) {
         *lock_unpoisoned(&self.0.holders) -= 1;
+        self.0.slot_released.notify_waiters();
     }
 }
 
@@ -335,19 +338,26 @@ impl DistributedLock for InMemoryLock {
         let group_reference = self.acquire_group(key);
 
         loop {
+            // 先订阅释放通知，使短于一次轮询的等待也能在截止前重试。
+            let released = group_reference.group.slot_released.notified();
             if let Some(permit) = Self::try_acquire_permit(&group_reference.group, semaphore) {
+                drop(released);
                 return Ok(self.build_guard(key.to_string(), group_reference, permit, expiry));
             }
 
             let remaining = expiry.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(LockError::Timeout {
-                    key: key.to_string(),
-                });
+                break;
             }
 
-            tokio::time::sleep(remaining.min(RETRY_INTERVAL)).await;
+            let _ = tokio::time::timeout(remaining.min(RETRY_INTERVAL), released).await;
+            if start.elapsed() >= expiry {
+                break;
+            }
         }
+        Err(LockError::Timeout {
+            key: key.to_string(),
+        })
     }
 
     /// 非阻塞式尝试获取内存锁

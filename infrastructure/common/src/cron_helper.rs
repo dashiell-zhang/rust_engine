@@ -51,6 +51,7 @@ pub fn get_next_occurrence(expression: &str, after: DateTime<Utc>) -> Result<Dat
         .ok_or_else(|| invalid("Cron 没有后续触发时间"))
 }
 
+/// 返回起始时间之后最多 count 个触发时间；计划耗尽时返回已找到的日期
 pub fn get_next_occurrences(
     expression: &str,
     mut after: DateTime<Utc>,
@@ -59,10 +60,11 @@ pub fn get_next_occurrences(
     let expression: CronExpression = expression.parse()?;
     let mut result = Vec::new();
     for _ in 0..count {
-        after = expression
-            .next_after(after)?
-            .ok_or_else(|| invalid("Cron 没有后续触发时间"))?;
-        result.push(after);
+        let Some(next) = expression.next_after(after)? else {
+            break;
+        };
+        result.push(next);
+        after = next;
     }
     Ok(result)
 }
@@ -388,9 +390,13 @@ impl CronExpression {
         let last = last_day(date.year(), date.month())?;
         if !self.fields[DAY].contains(&UNSPECIFIED) {
             let target = if self.last_day {
-                last.checked_sub(self.last_offset)
-                    .filter(|day| *day > 0)
-                    .ok_or_else(|| invalid("最后一天偏移超出当前月份"))?
+                if self.last_offset >= last {
+                    if self.nearest_weekday {
+                        return Err(invalid("最后一天偏移超出当前月份"));
+                    }
+                    return next_month(date);
+                }
+                last - self.last_offset
             } else if self.nearest_weekday {
                 self.first(DAY).min(last)
             } else {

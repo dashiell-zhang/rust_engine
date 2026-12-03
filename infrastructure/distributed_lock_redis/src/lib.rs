@@ -73,18 +73,44 @@ impl RedisLock {
     async fn try_acquire(
         &self,
         key: &str,
-        owner: &str,
         expiry_ms: u64,
         limit: u32,
-    ) -> Result<bool, LockError> {
-        redis::Script::new(UPDATE_LEASE)
-            .key(key)
-            .arg(owner)
-            .arg(expiry_ms)
-            .arg(limit)
-            .invoke_async(&mut self.conn_mgr.clone())
-            .await
-            .map_err(|error| LockError::InternalError(error.to_string()))
+    ) -> Result<Option<LockGuard>, LockError> {
+        let key = key.to_owned();
+        let mut conn = self.conn_mgr.clone();
+        let attempt = Box::pin(async move {
+            let owner = uuid::Uuid::new_v4().to_string();
+            let acquired = redis::Script::new(UPDATE_LEASE)
+                .key(&key)
+                .arg(&owner)
+                .arg(expiry_ms)
+                .arg(limit)
+                .invoke_async::<bool>(&mut conn)
+                .await;
+            match acquired {
+                Ok(granted) => Ok(granted.then(|| Self::build_guard(conn, key, owner))),
+                Err(error) => {
+                    // 回复失败时脚本可能已经授予租约。沿原连接异步移除本次成员。
+                    drop(Self::build_guard(conn, key, owner));
+                    Err(LockError::InternalError(error.to_string()))
+                }
+            }
+        });
+
+        // 取消后接管原申请。即使回复超时，也只尝试移除这次独有的成员。
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        let mut pending = scopeguard::guard(attempt, move |attempt| {
+            if let Some(runtime) = runtime {
+                runtime.spawn(async move {
+                    if let Ok(Some(guard)) = attempt.await {
+                        guard.release().await;
+                    }
+                });
+            }
+        });
+        let acquired = pending.as_mut().await;
+        drop(scopeguard::ScopeGuard::into_inner(pending));
+        acquired
     }
 
     /// 将锁时长安全转换为 Redis 使用的正整数毫秒数
@@ -106,9 +132,7 @@ impl RedisLock {
     /// Drop 不阻塞，显式 release 则等待脚本完成；两种方式都保留所有权校验
     ///
     /// Redis 锁的续期由 `RedisLock::renew` 通过连接执行，句柄本身不持有续期回调
-    fn build_guard(&self, redis_key: String, value: String) -> LockGuard {
-        // 克隆 ConnectionManager（Arc 克隆，开销极低），供释放回调捕获
-        let conn = self.conn_mgr.clone();
+    fn build_guard(conn: ConnectionManager, redis_key: String, value: String) -> LockGuard {
         let key_for_drop = redis_key.clone();
         let value_for_drop = value.clone();
 
@@ -173,15 +197,10 @@ impl DistributedLock for RedisLock {
             .ok_or_else(|| LockError::InvalidArgument {
                 message: "expiry 超出 Tokio Instant 可表示范围".into(),
             })?;
-        let lock_value = uuid::Uuid::new_v4().to_string();
-
         let redis_key = self.make_key(key);
         loop {
-            if self
-                .try_acquire(&redis_key, &lock_value, expiry_ms, semaphore)
-                .await?
-            {
-                return Ok(self.build_guard(redis_key, lock_value));
+            if let Some(guard) = self.try_acquire(&redis_key, expiry_ms, semaphore).await? {
+                return Ok(guard);
             }
 
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -225,15 +244,8 @@ impl DistributedLock for RedisLock {
             expiry
         };
         let expiry_ms = Self::expiry_millis(expiry)?;
-        let lock_value = uuid::Uuid::new_v4().to_string();
         let redis_key = self.make_key(key);
-        if self
-            .try_acquire(&redis_key, &lock_value, expiry_ms, semaphore)
-            .await?
-        {
-            return Ok(Some(self.build_guard(redis_key, lock_value)));
-        }
-        Ok(None)
+        self.try_acquire(&redis_key, expiry_ms, semaphore).await
     }
 
     /// 续期 Redis 锁

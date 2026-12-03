@@ -1,5 +1,7 @@
+use std::any::TypeId;
+use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant, SystemTime};
 
 use distributed_cache::options::CacheMetadata;
@@ -66,6 +68,29 @@ impl Expiry<String, L1CacheEntry> for L1CacheExpiry {
     }
 }
 
+type CreationKey = (String, TypeId);
+type CreationGates = Mutex<HashMap<CreationKey, Weak<CreationGate>>>;
+
+/// 仅在同键、同结果类型的调用仍在创建或等待时保留。
+struct CreationGate {
+    key: CreationKey,
+    gates: Arc<CreationGates>,
+    lock: tokio::sync::Mutex<()>,
+}
+
+impl Drop for CreationGate {
+    fn drop(&mut self) {
+        let mut gates = self.gates.lock().unwrap_or_else(|e| e.into_inner());
+        // 最后一个调用退出时，另一个调用可能已为该键创建了新锁。
+        if gates
+            .get(&self.key)
+            .is_some_and(|gate| std::ptr::eq(gate.as_ptr(), self))
+        {
+            gates.remove(&self.key);
+        }
+    }
+}
+
 /// L1+L2 混合缓存
 ///
 /// L1 为进程内内存缓存（基于 moka），L2 为外部分布式缓存（实现 `DistributedCache` 的任意后端）
@@ -77,6 +102,8 @@ pub struct HybridCache {
 
     /// L2 分布式缓存后端
     l2: Arc<dyn DistributedCache>,
+
+    creation_gates: Arc<CreationGates>,
 }
 
 impl HybridCache {
@@ -92,10 +119,33 @@ impl HybridCache {
             .expire_after(L1CacheExpiry)
             .build();
 
-        Self { l1, l2 }
+        Self {
+            l1,
+            l2,
+            creation_gates: Arc::default(),
+        }
+    }
+
+    fn creation_gate<T>(&self, key: &str) -> Arc<CreationGate> {
+        let key = (key.to_owned(), typeid::of::<T>());
+        let mut gates = self
+            .creation_gates
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(CreationGate {
+            key: key.clone(),
+            gates: self.creation_gates.clone(),
+            lock: tokio::sync::Mutex::new(()),
+        });
+        gates.insert(key, Arc::downgrade(&gate));
+        gate
     }
 
     /// 获取缓存值，若不存在则通过工厂方法生成并同时写入 L1 与 L2
+    /// 同一实例上相同键和结果类型的并发创建共用一次成功写入。
     ///
     /// - `key`：缓存键
     /// - `ttl_seconds`：L1 与 L2 共同遵守的存活时长（秒），须大于 0
@@ -111,6 +161,12 @@ impl HybridCache {
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<T, HybridCacheError>>,
     {
+        if let Some(value) = self.get_json(key).await? {
+            return Ok(value);
+        }
+
+        let gate = self.creation_gate::<T>(key);
+        let _guard = gate.lock.lock().await;
         if let Some(value) = self.get_json(key).await? {
             return Ok(value);
         }

@@ -65,6 +65,7 @@ pub trait FileService: Send + Sync {
         &self,
         dto: RemoteUploadFileDto,
         current_user: &CurrentUser,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<String, AppError>;
     async fn delete_file(&self, id: i64, current_user: &CurrentUser) -> Result<bool, AppError>;
 }

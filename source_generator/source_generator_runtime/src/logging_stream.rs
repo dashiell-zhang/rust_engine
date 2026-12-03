@@ -78,6 +78,10 @@ impl<T, C: FnMut(&T, bool, bool) -> StreamItemLog> StreamObserver<T> for StreamL
     }
 
     fn on_item(&mut self, _context: &InvocationContext, item: &T) -> bool {
+        // 首次错误已结束本次调用日志，源流仍由调用方继续枚举
+        if self.failed {
+            return false;
+        }
         let invocation = self
             .invocation
             .as_mut()
@@ -92,14 +96,13 @@ impl<T, C: FnMut(&T, bool, bool) -> StreamItemLog> StreamObserver<T> for StreamL
                 if let Some(value) = value {
                     self.captured_items.push(value);
                 }
-                false
             }
             StreamItemLog::Error(error) => {
                 self.failed = true;
                 invocation.fail(|| error.unwrap_or(Value::Null));
-                true
             }
         }
+        false
     }
 
     fn on_finish(&mut self, _context: &InvocationContext, completion: StreamCompletion) {

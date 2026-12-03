@@ -84,17 +84,19 @@ impl<'a> TaskCenterService<'a> {
                 },
             )
             .await?;
-        write_data_update_log_with_connection(
-            &tx,
-            self.context.id_generator,
-            "TaskSetting",
-            id,
-            "update",
-            Some(setting_snapshot(&change.before)),
-            Some(setting_snapshot(&change.after)),
-            Some(current_user),
-        )
-        .await?;
+        if change.before != change.after {
+            write_data_update_log_with_connection(
+                &tx,
+                self.context.id_generator,
+                "TaskSetting",
+                id,
+                "update",
+                Some(setting_snapshot(&change.before)),
+                Some(setting_snapshot(&change.after)),
+                Some(current_user),
+            )
+            .await?;
+        }
         tx.commit().await.map_err(to_app_error)?;
         self.notify_setting_changed(id).await;
         Ok(true)

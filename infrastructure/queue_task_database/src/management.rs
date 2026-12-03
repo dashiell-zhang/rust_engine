@@ -9,8 +9,9 @@ use common::{app_error::AppError, cron_helper};
 use identifier_generator::IdentifierGenerator;
 use repository_core::{SoftDeleteEntityExt, versioned::VersionedActiveModel};
 use sea_orm::{
-    ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, ExprTrait, IntoActiveModel,
-    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, DatabaseTransaction, DbErr, ExprTrait,
+    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait,
+    sea_query::Expr,
 };
 
 type Result<T> = std::result::Result<T, AppError>;
@@ -247,16 +248,20 @@ impl<'a> QueueTaskManagement<'a> {
             request.cron
         };
         let mut active = before.clone().into_active_model();
-        active.parameter = Set(request.parameter);
-        active.semaphore = Set(request.semaphore);
-        active.cron = Set(cron);
-        active.is_enable = Set(request.is_enable);
-        active.remark = Set(request.remark);
-        active.update_user_id = Set(Some(actor_user_id));
-        let after = active
-            .update_versioned(tx)
-            .await
-            .map_err(repository_core::versioned::write_error)?;
+        active.parameter.set_if_not_equals(request.parameter);
+        active.semaphore.set_if_not_equals(request.semaphore);
+        active.cron.set_if_not_equals(cron);
+        active.is_enable.set_if_not_equals(request.is_enable);
+        active.remark.set_if_not_equals(request.remark);
+        active.update_user_id.set_if_not_equals(Some(actor_user_id));
+        let after = if active.is_changed() {
+            active
+                .update_versioned(tx)
+                .await
+                .map_err(repository_core::versioned::write_error)?
+        } else {
+            before.clone()
+        };
         Ok(TaskSettingChange { before, after })
     }
 

@@ -320,11 +320,11 @@ pub async fn test_llm_app(
     let service = adapter.llm_app()?;
 
     match service
-        .test_llm_app_with_cancellation(request, cancellation.0)
+        .test_llm_app_with_cancellation(request, cancellation.0.clone())
         .await
     {
         Ok(result) => Ok((StatusCode::OK, Json(result)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(cancellation.error_response(error)),
     }
 }
 

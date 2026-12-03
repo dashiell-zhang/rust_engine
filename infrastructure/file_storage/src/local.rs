@@ -52,7 +52,11 @@ impl AppFileStorage for LocalFileStorage {
             .file_name()
             .and_then(|item| item.to_str())
             .ok_or_else(|| AppError::bad_request("本地文件路径非法"))?;
-        let target = self.normalize_relative_path(&format!("{remote_path}/{file_name}"))?;
+        let target = if remote_path.is_empty() {
+            self.normalize_relative_path(file_name)?
+        } else {
+            self.normalize_relative_path(&format!("{remote_path}/{file_name}"))?
+        };
 
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent)

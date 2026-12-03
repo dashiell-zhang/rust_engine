@@ -49,4 +49,6 @@ prefix = "Example:"
 
 对需要两层缓存的读取路径，将宿主的 L2 传给 `HybridCache::new(l2, 1000, 30)`，其中 1000 是 L1 容量，30 是 L1 秒数上限。调用 `set_json("catalog:published", &true, 60).await?` 写入，再用 `get_json::<bool>("catalog:published").await?` 读取。L1 也受 L2 截止时间约束。
 
+需要在未命中时加载数据，可调用 `get_or_create_json(key, 60, factory)`。同一实例内，对相同键和结果类型的并发读取共用一次成功的加载。工厂失败或执行它的调用被取消后，其他调用可以重试。
+
 更新业务数据后，`remove` 会删除当前实例的 L1 和共享 L2。其他实例的 L1 可通过[事件广播](event-bus.md)通知失效，或等待其短有效期结束。为服务方法自动关联缓存时，见[调用行为宏](invocation-macros.md)。

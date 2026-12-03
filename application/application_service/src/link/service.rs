@@ -3,8 +3,8 @@ use repository::link;
 use repository_core::pagination::SignedPage;
 use repository_core::versioned::VersionedActiveModel;
 use sea_orm::{
-    ColumnTrait, DerivePartialModel, IntoActiveModel, PaginatorTrait, PartialModelTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, prelude::DateTimeWithTimeZone,
+    ActiveModelTrait, ColumnTrait, DerivePartialModel, IntoActiveModel, PaginatorTrait,
+    PartialModelTrait, QueryFilter, QueryOrder, QuerySelect, Set, prelude::DateTimeWithTimeZone,
 };
 use serde_json::json;
 
@@ -54,6 +54,7 @@ impl<'a> LinkService<'a> {
         }
 
         let list = LinkDetails::select_cols(query.select_only())
+            .order_by_asc(link::Column::Sort)
             .order_by_desc(link::Column::Id)
             .signed_page(skip, params.page_size)
             .into_model::<LinkDetails>()
@@ -184,14 +185,18 @@ impl<'a> LinkService<'a> {
             "sort": model.sort,
         });
         let mut active = model.into_active_model();
-        active.name = Set(dto.name);
-        active.url = Set(dto.url);
-        active.sort = Set(dto.sort);
+        active.name.set_if_not_equals(dto.name);
+        active.url.set_if_not_equals(dto.url);
+        active.sort.set_if_not_equals(dto.sort);
+        let changed = active.is_changed();
 
         let updated_model = active
             .update_versioned(self.context.db)
             .await
             .map_err(repository_core::versioned::write_error)?;
+        if !changed {
+            return Ok(true);
+        }
 
         write_data_update_log(
             self.context,

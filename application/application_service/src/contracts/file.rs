@@ -108,8 +108,10 @@ impl application_interface::services::file::FileService for crate::file::service
         &self,
         dto: RemoteUploadFileDto,
         current_user: &CurrentUser,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<String, AppError> {
-        crate::file::service::FileService::remote_upload_file(self, dto, current_user).await
+        crate::file::service::FileService::remote_upload_file(self, dto, current_user, stopping)
+            .await
     }
     async fn delete_file(&self, id: i64, current_user: &CurrentUser) -> Result<bool, AppError> {
         crate::file::service::FileService::delete_file(self, id, current_user).await

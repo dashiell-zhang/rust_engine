@@ -9,8 +9,8 @@ use std::pin::Pin;
 use async_recursion::async_recursion;
 use repository::{article, category};
 use sea_orm::{
-    ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, sea_query::Expr,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, ExprTrait, IntoActiveModel,
+    PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, Set, sea_query::Expr,
 };
 use serde_json::json;
 
@@ -280,33 +280,36 @@ impl<'a> ArticleService<'a> {
             "remark": model.remark,
         });
         let mut active = model.into_active_model();
-        active.name = Set(dto.name);
-        active.sort = Set(dto.sort);
-        active.parent_id = Set(dto.parent_id);
-        active.remark = Set(dto.remark);
+        active.name.set_if_not_equals(dto.name);
+        active.sort.set_if_not_equals(dto.sort);
+        active.parent_id.set_if_not_equals(dto.parent_id);
+        active.remark.set_if_not_equals(dto.remark);
+        let changed = active.is_changed();
 
         let updated_model = active
             .update_versioned(&tx)
             .await
             .map_err(repository_core::versioned::write_error)?;
 
-        write_data_update_log_with_connection(
-            &tx,
-            self.context.id_generator,
-            "Category",
-            category_id,
-            "update",
-            Some(before_log),
-            Some(json!({
-                "id": updated_model.id,
-                "name": updated_model.name,
-                "sort": updated_model.sort,
-                "parent_id": updated_model.parent_id,
-                "remark": updated_model.remark,
-            })),
-            Some(current_user),
-        )
-        .await?;
+        if changed {
+            write_data_update_log_with_connection(
+                &tx,
+                self.context.id_generator,
+                "Category",
+                category_id,
+                "update",
+                Some(before_log),
+                Some(json!({
+                    "id": updated_model.id,
+                    "name": updated_model.name,
+                    "sort": updated_model.sort,
+                    "parent_id": updated_model.parent_id,
+                    "remark": updated_model.remark,
+                })),
+                Some(current_user),
+            )
+            .await?;
+        }
 
         tx.commit().await.map_err(to_app_error)?;
         Ok(true)
@@ -414,6 +417,7 @@ impl<'a> ArticleService<'a> {
         }
 
         let articles = query
+            .order_by_asc(article::Column::Sort)
             .order_by_desc(article::Column::Id)
             .signed_page(skip, params.page_size)
             .all(self.context.db)
@@ -936,19 +940,23 @@ impl<'a> ArticleService<'a> {
                 || (model.is_display && (model.sort != dto.sort || model.title != dto.title)),
         };
         let mut active = model.into_active_model();
-        active.category_id = Set(category_id);
-        active.title = Set(dto.title);
-        active.content = Set(dto.content);
-        active.digest = Set(digest);
-        active.is_recommend = Set(dto.is_recommend);
-        active.is_display = Set(dto.is_display);
-        active.sort = Set(dto.sort);
-        active.click_count = Set(dto.click_count);
+        active.category_id.set_if_not_equals(category_id);
+        active.title.set_if_not_equals(dto.title);
+        active.content.set_if_not_equals(dto.content);
+        active.digest.set_if_not_equals(digest);
+        active.is_recommend.set_if_not_equals(dto.is_recommend);
+        active.is_display.set_if_not_equals(dto.is_display);
+        active.sort.set_if_not_equals(dto.sort);
+        active.click_count.set_if_not_equals(dto.click_count);
+        let changed = active.is_changed();
 
         let updated_model = active
             .update_versioned(db)
             .await
             .map_err(repository_core::versioned::write_error)?;
+        if !changed {
+            return Ok(changes);
+        }
 
         write_data_update_log_with_connection(
             db,

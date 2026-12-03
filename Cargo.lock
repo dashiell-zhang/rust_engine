@@ -1783,6 +1783,7 @@ dependencies = [
  "distributed_lock",
  "md-5 0.11.0",
  "redis",
+ "scopeguard",
  "tokio",
  "tracing",
  "uuid",
@@ -2593,6 +2594,8 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror",
+ "tokio",
+ "typeid",
 ]
 
 [[package]]

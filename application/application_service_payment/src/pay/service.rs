@@ -540,8 +540,11 @@ impl<'a> PayService<'a> {
             .await?;
         let result = async {
             let Some(order) = self.load_payment_order(&order_no).await? else {
-                return Ok(false);
+                return Err(AppError::bad_request("支付通知对应订单不存在"));
             };
+            if order.price != amount {
+                return Err(AppError::bad_request("支付通知金额与订单金额不匹配"));
+            }
             let same = |o: &order::Model| {
                 o.pay_state
                     && o.price == amount
@@ -550,10 +553,13 @@ impl<'a> PayService<'a> {
                     && o.serial_no.as_deref() == Some(transaction)
             };
             if order.pay_state {
-                return Ok(same(&order));
+                if same(&order) {
+                    return Ok(true);
+                }
+                return Err(AppError::bad_request("订单已有不同的支付记录"));
             }
-            if order.price != amount || order.state != "待支付" {
-                return Ok(false);
+            if order.state != "待支付" {
+                return Err(AppError::bad_request("当前订单状态不允许确认支付"));
             }
             let id = order.id;
             let mut active = order.into_active_model();
@@ -565,13 +571,18 @@ impl<'a> PayService<'a> {
             active.state = Set("已支付".into());
             match active.update_versioned(self.context.db).await {
                 Ok(_) => Ok(true),
-                Err(sea_orm::DbErr::RecordNotUpdated) => Ok(order::Entity::find_active()
-                    .filter(order::Column::Id.eq(id))
-                    .one(self.context.db)
-                    .await
-                    .map_err(to_app_error)?
-                    .as_ref()
-                    .is_some_and(same)),
+                Err(sea_orm::DbErr::RecordNotUpdated) => {
+                    let current = order::Entity::find_active()
+                        .filter(order::Column::Id.eq(id))
+                        .one(self.context.db)
+                        .await
+                        .map_err(to_app_error)?;
+                    if current.as_ref().is_some_and(same) {
+                        Ok(true)
+                    } else {
+                        Err(AppError::bad_request("订单状态已变化，请重试支付通知"))
+                    }
+                }
                 Err(e) => Err(to_app_error(e)),
             }
         }

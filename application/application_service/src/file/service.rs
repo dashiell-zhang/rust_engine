@@ -88,17 +88,18 @@ impl<'a> FileService<'a> {
         let storage_file_name = format!("{file_id}{extension}");
         let file_path = folder_path.join(&storage_file_name);
 
-        move_file(&dto.temp_file_path, &file_path).await?;
+        let mut staging_file = move_file(&dto.temp_file_path, &file_path).await?;
+        if self.context.file_storage.is_none() {
+            staging_file.preserve();
+        }
 
         let file_length = fs::metadata(&file_path)
             .await
             .map_err(|error| AppError::internal(format!("读取文件信息失败: {error}")))?
             .len() as i64;
 
-        let mut is_success = true;
-
         if let Some(file_storage) = self.context.file_storage {
-            is_success = file_storage
+            let is_success = file_storage
                 .file_upload(
                     file_path
                         .to_str()
@@ -109,14 +110,11 @@ impl<'a> FileService<'a> {
                 )
                 .await?;
 
-            if is_success {
-                io_helper::delete_file(&file_path);
+            if !is_success {
+                return Err(AppError::bad_request("文件上传失败"));
             }
         }
-
-        if !is_success {
-            return Err(AppError::bad_request("文件上传失败"));
-        }
+        drop(staging_file);
 
         // 存储对象名与文件记录分别发号，保持独立身份。
         let file_id = self
@@ -638,6 +636,7 @@ impl<'a> FileService<'a> {
         &self,
         dto: RemoteUploadFileDto,
         current_user: &CurrentUser,
+        stopping: &common::cancellation::CancellationToken,
     ) -> Result<String, AppError> {
         let temp_dir = Path::new(self.context.root_path).join("temps");
         fs::create_dir_all(&temp_dir)
@@ -649,15 +648,17 @@ impl<'a> FileService<'a> {
             io_helper::file_extension(&dto.file_name)
         );
         let factory = self.context.http_client_factory;
-        let path = common::http_client_helper::download_file(
-            &factory.streaming_client(),
-            &dto.url,
-            &temp_dir,
-            Some(&temp_name),
-            factory.request_timeout(),
-        )
-        .await
-        .map_err(|_| AppError::bad_request("远程文件下载失败"))?;
+        let path = stopping
+            .run_until_cancelled(common::http_client_helper::download_file(
+                &factory.streaming_client(),
+                &dto.url,
+                &temp_dir,
+                Some(&temp_name),
+                factory.request_timeout(),
+            ))
+            .await
+            .ok_or_else(AppError::cancelled)?
+            .map_err(|_| AppError::bad_request("远程文件下载失败"))?;
         let guard = TemporaryFileGuard::new(path);
         self.upload_file(
             UploadFileDto {
@@ -756,27 +757,25 @@ fn metadata_rejected(error: &sea_orm::DbErr) -> bool {
 }
 
 /// 不覆盖目标，即使发号冲突，也只允许补偿本次拥有的文件。
-async fn move_file(from: &str, to: &Path) -> Result<(), AppError> {
+async fn move_file(from: &str, to: &Path) -> Result<TemporaryFileGuard, AppError> {
     let from = std::path::PathBuf::from(from);
     let to = to.to_owned();
-    tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-        match std::fs::hard_link(&from, &to) {
-            Ok(()) => {}
+    tokio::task::spawn_blocking(move || -> std::io::Result<TemporaryFileGuard> {
+        let guard = match std::fs::hard_link(&from, &to) {
+            Ok(()) => TemporaryFileGuard::new(to),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
             Err(_) => {
                 let mut source = std::fs::File::open(&from)?;
                 let mut target = std::fs::File::create_new(&to)?;
-                let mut guard = TemporaryFileGuard::new(&to);
+                let guard = TemporaryFileGuard::new(to);
                 let copied = std::io::copy(&mut source, &mut target);
                 drop(target);
                 copied?;
-                guard.preserve();
+                guard
             }
-        }
-        let mut guard = TemporaryFileGuard::new(&to);
+        };
         std::fs::remove_file(from)?;
-        guard.preserve();
-        Ok(())
+        Ok(guard)
     })
     .await
     .map_err(|error| AppError::internal(format!("移动文件任务失败: {error}")))?

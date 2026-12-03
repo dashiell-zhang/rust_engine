@@ -210,14 +210,18 @@ fn build_temp_upload_path(temp_dir: &Path, file_name: &str) -> PathBuf {
 pub async fn remote_upload_file(
     State(app_state): State<Arc<AppState>>,
     user_ctx: UserContext,
+    stopping: webapi_core::request_cancellation::RequestCancellation,
     Json(dto): Json<RemoteUploadFileDto>,
 ) -> Result<Response, AppError> {
     let service = app_state.services().file()?;
     let current_user = user_ctx.current_user();
 
-    match service.remote_upload_file(dto, &current_user).await {
+    match service
+        .remote_upload_file(dto, &current_user, &stopping.0)
+        .await
+    {
         Ok(id) => Ok((StatusCode::OK, Json(id)).into_response()),
-        Err(error) => Err(error.into()),
+        Err(error) => Ok(stopping.error_response(error)),
     }
 }
 

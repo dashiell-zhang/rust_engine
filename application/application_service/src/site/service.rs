@@ -232,14 +232,12 @@ fn to_app_error(error: sea_orm::DbErr) -> AppError {
     AppError::internal(error.to_string())
 }
 
-#[allow(clippy::collapsible_if)]
 mod webapi_impl {
     use super::SiteService;
 
     use application_interface::error::AppError;
     use application_model::site::models::{EditSiteDto, SiteDto};
     use application_runtime::context::{CurrentUser, WebApiContext};
-    use distributed_cache::{CacheEntryOptions, DistributedCacheExt};
 
     /// WebAPI 宿主站点应用服务
     pub struct SiteWebApiService<'a> {
@@ -253,60 +251,20 @@ mod webapi_impl {
             Self { context }
         }
 
-        /// 站点信息缓存键
-        fn site_cache_key() -> &'static str {
-            "site:info"
-        }
-
-        /// 获取站点信息并缓存结果
+        /// 获取站点信息
         pub async fn get_site(&self) -> Result<SiteDto, AppError> {
-            if let Some(cache) = self.context.cache
-                && let Some(cached_value) = cache.get_string(Self::site_cache_key()).await?
-            {
-                let cached_site =
-                    serde_json::from_str::<SiteDto>(&cached_value).map_err(|error| {
-                        AppError::internal(format!("反序列化站点缓存失败: {error}"))
-                    })?;
-                return Ok(cached_site);
-            }
-
-            let site = SiteService::new(self.context.app).get_site().await?;
-
-            if let Some(cache) = self.context.cache {
-                let cache_value = serde_json::to_string(&site)
-                    .map_err(|error| AppError::internal(format!("序列化站点缓存失败: {error}")))?;
-                let _ = cache
-                    .set_string_with_options(
-                        Self::site_cache_key(),
-                        &cache_value,
-                        CacheEntryOptions::relative(std::time::Duration::from_secs(300)),
-                    )
-                    .await;
-            }
-
-            Ok(site)
+            SiteService::new(self.context.app).get_site().await
         }
 
-        /// 更新站点信息并清理缓存
+        /// 更新站点信息
         pub async fn update_site(
             &self,
             dto: EditSiteDto,
             current_user: &CurrentUser,
         ) -> Result<bool, AppError> {
-            let result = SiteService::new(self.context.app)
+            SiteService::new(self.context.app)
                 .update_site(dto, current_user)
-                .await?;
-
-            self.invalidate_site_cache().await;
-
-            Ok(result)
-        }
-
-        /// 删除站点缓存
-        async fn invalidate_site_cache(&self) {
-            if let Some(cache) = self.context.cache {
-                let _ = cache.remove(Self::site_cache_key()).await;
-            }
+                .await
         }
     }
 }
